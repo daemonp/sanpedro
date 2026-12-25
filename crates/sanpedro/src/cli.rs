@@ -55,7 +55,7 @@ JAIL COMMANDS (target-first):
   sanpedro <JAIL> -- <CMD...>      Run a command inside the jail
   sanpedro <JAIL> <ACTION>         Operate on a specific jail (run `sanpedro <JAIL> --help`)
 
-  Actions: shell, exec, ssh, start, stop, restart, status, logs, chrome, term (ghostty),
+  Actions: shell, exec, ssh, proxy, start, stop, restart, status, logs, chrome, term (ghostty),
            opencode, claude, agy, gh, autostart, desktop, edit, upgrade, rollback, rm
 
 SHELL COMPLETIONS:
@@ -171,6 +171,16 @@ pub enum SshAction {
 }
 
 #[derive(Debug, Subcommand)]
+pub enum ProxyAction {
+    /// Show SOCKS5 proxy configuration, URL, and host listener status
+    Status,
+    /// Print the SOCKS5 proxy URL (`socks5h://...`)
+    Url,
+    /// Print shell export lines (ALL_PROXY, HTTP_PROXY, HTTPS_PROXY)
+    Env,
+}
+
+#[derive(Debug, Subcommand)]
 pub enum GlobalCommand {
     /// Manage the base Arch guest rootfs image
     Image {
@@ -210,6 +220,9 @@ pub enum GlobalCommand {
         /// Authorize an initial SSH public key (`.pub` file path or raw key, repeatable; implies `--ssh`)
         #[arg(long = "ssh-key")]
         ssh_keys: Vec<String>,
+        /// Enable opt-in host-to-guest SOCKS5 proxy over vsock:5003
+        #[arg(long)]
+        proxy: bool,
     },
     /// List configured jails, running state, backends, and OpenCode port
     #[command(alias = "ls")]
@@ -330,6 +343,11 @@ pub enum JailAction {
         #[command(subcommand)]
         action: Option<SshAction>,
     },
+    /// Inspect or export this jail's opt-in SOCKS5 proxy URL
+    Proxy {
+        #[command(subcommand)]
+        action: Option<ProxyAction>,
+    },
     /// Open an interactive PTY shell inside /workspace (auto-starts VM)
     Shell,
     /// Execute a command inside the jail (auto-starts VM)
@@ -415,6 +433,7 @@ pub enum Command {
         mounts: Vec<String>,
         ssh: bool,
         ssh_keys: Vec<String>,
+        proxy: bool,
     },
     List {
         json: bool,
@@ -484,6 +503,10 @@ pub enum Command {
         name: String,
         action: Option<SshAction>,
         extra_args: Vec<String>,
+    },
+    Proxy {
+        name: String,
+        action: Option<ProxyAction>,
     },
     Claude {
         name: String,
@@ -574,6 +597,7 @@ where
                 mounts,
                 ssh,
                 ssh_keys,
+                proxy,
             } => Command::Init {
                 name,
                 workspace,
@@ -584,6 +608,7 @@ where
                 mounts,
                 ssh,
                 ssh_keys,
+                proxy,
             },
             GlobalCommand::List { json } => Command::List { json },
             GlobalCommand::Status { json } => Command::Status { name: None, json },
@@ -700,6 +725,7 @@ where
             action,
             extra_args: Vec::new(),
         },
+        JailAction::Proxy { action } => Command::Proxy { name: jail, action },
         JailAction::Claude { args } => Command::Claude { name: jail, args },
         JailAction::Agy { args } => Command::Agy { name: jail, args },
         JailAction::Gh { args } => Command::Gh { name: jail, args },
@@ -749,6 +775,7 @@ pub fn session_connect(command: &Command) -> Option<SessionConnect> {
         | Command::Restart { .. }
         | Command::Autostart { .. }
         | Command::Desktop { .. }
+        | Command::Proxy { .. }
         | Command::Upgrade { .. }
         | Command::Gc { .. }
         | Command::Rm { .. }
@@ -801,6 +828,7 @@ mod tests {
             &["sanpedro", "image", "build"],
             &["sanpedro", "kernel", "build"],
             &["sanpedro", "init", "acme"],
+            &["sanpedro", "init", "acme", "--proxy"],
             &["sanpedro", "new", "acme", "--workspace", "/tmp/ws"],
             &[
                 "sanpedro",
@@ -834,6 +862,10 @@ mod tests {
             &["sanpedro", "acme", "shell"],
             &["sanpedro", "acme", "status"],
             &["sanpedro", "acme", "status", "--json"],
+            &["sanpedro", "acme", "proxy"],
+            &["sanpedro", "acme", "proxy", "status"],
+            &["sanpedro", "acme", "proxy", "url"],
+            &["sanpedro", "acme", "proxy", "env"],
             &["sanpedro", "acme", "logs"],
             &["sanpedro", "acme", "logs", "opencode", "-n", "50", "-f"],
             &["sanpedro", "acme", "logs", "--list"],

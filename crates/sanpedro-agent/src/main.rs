@@ -8,8 +8,9 @@ use sanpedro_agent::boot::{
 use sanpedro_agent::display::start_display_bridge;
 use sanpedro_agent::fido::start_fido_uhid_bridge;
 use sanpedro_agent::mounts::{apply_guest_mounts, mount_virtual_fs};
+use sanpedro_agent::proxy::start_socks5_vsock_server;
 use sanpedro_agent::server::{AgentRuntime, serve_vsock};
-use sanpedro_proto::boot::{BootConfig, CONTROL_VSOCK_PORT, DisplayMode};
+use sanpedro_proto::boot::{BootConfig, CONTROL_VSOCK_PORT, DisplayMode, PROXY_VSOCK_PORT};
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -160,6 +161,10 @@ fn main() {
 
     if display_ready {
         launch_xdg_autostart(&rt.state, &rt.boot, &rt.runtime_dir, &rt.state_dir);
+    }
+
+    if rt.boot.socks5_proxy {
+        start_socks5_vsock_server(PROXY_VSOCK_PORT);
     }
 
     eprintln!("[sanpedro-agent] listening on vsock port {CONTROL_VSOCK_PORT}");

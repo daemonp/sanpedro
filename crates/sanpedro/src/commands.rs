@@ -1,6 +1,6 @@
 use crate::cli::{
     AutostartAction, Command, DesktopAction, ImageCommand, KernelCommand, OpenCodeAction,
-    SessionConnect, ShellKind, SshAction, session_connect,
+    ProxyAction, SessionConnect, ShellKind, SshAction, session_connect,
 };
 use crate::client::{AgentClient, is_stdin_tty, is_stdout_tty};
 use crate::completions::{complete_words, completion_script, format_candidates};
@@ -10,14 +10,17 @@ use crate::config::{
 };
 use crate::doctor::{print_doctor_report, run_doctor};
 use crate::lock::{is_vm_locked, read_pid};
+use crate::proxy::{
+    format_proxy_host, is_proxy_listening, proxy_display_url, proxy_url, render_proxy_env,
+};
 use crate::ssh::{
     parse_ssh_pubkey_input, remove_key_from_authorized_keys, render_ssh_client_config,
     start_ssh_service, sync_ssh_host_files,
 };
 use crate::store::{
-    InitOptions, ProjectPaths, ensure_ssh_port, gc_storage, init_project_with_options,
-    is_rootfs_outdated, list_projects, load_project, remove_project, rollback_project,
-    upgrade_project,
+    InitOptions, ProjectPaths, ensure_proxy_port, ensure_ssh_port, gc_storage,
+    init_project_with_options, is_rootfs_outdated, list_projects, load_project, remove_project,
+    rollback_project, upgrade_project,
 };
 use crate::vm::{
     ensure_running, run_krun_in_userns, run_vm_in_process, start_opencode_service, start_vm,
@@ -150,6 +153,9 @@ struct ProjectStatusJson {
     opencode_autostart: bool,
     ssh_port: u16,
     ssh_enabled: bool,
+    proxy_enabled: bool,
+    proxy_bind: String,
+    proxy_port: u16,
     yubikey_fido2: bool,
     rootfs_outdated: bool,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -187,6 +193,9 @@ fn collect_project_status(
         opencode_autostart: proj.opencode.autostart,
         ssh_port: proj.ssh.port,
         ssh_enabled: proj.ssh.enabled,
+        proxy_enabled: proj.proxy.enabled,
+        proxy_bind: proj.proxy.bind.clone(),
+        proxy_port: proj.proxy.port,
         yubikey_fido2: proj.yubikey.fido2,
         rootfs_outdated: is_rootfs_outdated(global, paths),
         uptime_secs: None,
@@ -270,6 +279,14 @@ fn print_project_status_human(st: &ProjectStatusJson) {
         println!(
             "SSH:       port {} (enabled={})",
             st.ssh_port, st.ssh_enabled
+        );
+    }
+    if st.proxy_port > 0 {
+        println!(
+            "Proxy:     socks5h://{}:{} (enabled={})",
+            format_proxy_host(&st.proxy_bind),
+            st.proxy_port,
+            st.proxy_enabled
         );
     }
     println!("YubiKey:   fido2={}", st.yubikey_fido2);
@@ -358,6 +375,7 @@ fn init(
     raw_mounts: Vec<String>,
     ssh: bool,
     raw_ssh_keys: Vec<String>,
+    proxy: bool,
 ) -> Result<i32> {
     let mounts: Vec<MountSpec> = raw_mounts
         .iter()
@@ -384,6 +402,7 @@ fn init(
             mounts,
             ssh_enabled,
             ssh_authorized_keys,
+            proxy_enabled: proxy,
         },
     )?;
     if proj.ssh.enabled {
@@ -401,6 +420,9 @@ fn init(
             proj.ssh.port
         );
     }
+    if proj.proxy.enabled {
+        println!("  Proxy:     {} (enabled)", proxy_display_url(&proj.proxy));
+    }
     println!();
     println!(
         "Credentials are isolated per jail (never copied from host). Enter or authenticate inside:"
@@ -408,6 +430,9 @@ fn init(
     println!("  sanpedro {}", proj.name);
     if proj.ssh.enabled {
         println!("  sanpedro {} ssh", proj.name);
+    }
+    if proj.proxy.enabled {
+        println!("  eval \"$(sanpedro {} proxy env)\"", proj.name);
     }
     println!("  sanpedro {} gh auth login", proj.name);
     println!("  sanpedro {} claude", proj.name);
@@ -662,7 +687,10 @@ fn rollback(global: &GlobalConfig, name: &str) -> Result<i32> {
 }
 
 fn start(global: &GlobalConfig, name: &str, foreground: bool) -> Result<i32> {
-    let (proj, paths) = load_project(global, name)?;
+    let (mut proj, paths) = load_project(global, name)?;
+    if proj.proxy.enabled && proj.proxy.port == 0 {
+        ensure_proxy_port(global, &mut proj, &paths)?;
+    }
     start_vm(global, &proj, &paths, foreground)?;
     if !foreground {
         println!("Started VM '{}'", proj.name);
@@ -1371,9 +1399,54 @@ fn remove(global: &GlobalConfig, name: &str, yes: bool) -> Result<i32> {
 }
 
 fn vm_run(global: &GlobalConfig, name: &str) -> Result<i32> {
-    let (proj, paths) = load_project(global, name)?;
+    let (mut proj, paths) = load_project(global, name)?;
+    if proj.proxy.enabled && proj.proxy.port == 0 {
+        ensure_proxy_port(global, &mut proj, &paths)?;
+    }
     run_vm_in_process(global, &proj, &paths, false)?;
     Ok(0)
+}
+
+fn proxy(global: &GlobalConfig, name: &str, action: Option<ProxyAction>) -> Result<i32> {
+    let (mut proj, paths) = load_project(global, name)?;
+    let port = ensure_proxy_port(global, &mut proj, &paths)?;
+    match action {
+        None | Some(ProxyAction::Url) => {
+            if !proj.proxy.enabled {
+                eprintln!(
+                    "warning: SOCKS5 proxy is disabled for '{}' (set `[proxy] enabled = true` in {} and restart)",
+                    proj.name,
+                    paths.config_file.display()
+                );
+            }
+            println!("{}", proxy_url(&proj.proxy));
+            Ok(0)
+        }
+        Some(ProxyAction::Env) => {
+            if !proj.proxy.enabled {
+                eprintln!(
+                    "warning: SOCKS5 proxy is disabled for '{}' (set `[proxy] enabled = true` in {} and restart)",
+                    proj.name,
+                    paths.config_file.display()
+                );
+            }
+            print!("{}", render_proxy_env(&proj.proxy));
+            Ok(0)
+        }
+        Some(ProxyAction::Status) => {
+            let vm_running = is_vm_locked(&paths.vm_lock);
+            let listening =
+                vm_running && proj.proxy.enabled && is_proxy_listening(&proj.proxy.bind, port);
+            let auth = !proj.proxy.password.is_empty();
+            println!(
+                "Proxy '{}': enabled={}, listening={}, auth={}",
+                proj.name, proj.proxy.enabled, listening, auth
+            );
+            println!("  Bind: {}:{}", proj.proxy.bind, port);
+            println!("  URL:  {}", proxy_display_url(&proj.proxy));
+            Ok(0)
+        }
+    }
 }
 
 fn ssh(
@@ -1594,6 +1667,7 @@ pub fn dispatch(command: Command) -> Result<i32> {
             mounts,
             ssh,
             ssh_keys,
+            proxy,
         } => init(
             &global,
             &name,
@@ -1605,6 +1679,7 @@ pub fn dispatch(command: Command) -> Result<i32> {
             mounts,
             ssh,
             ssh_keys,
+            proxy,
         ),
         Command::List { json } => list(&global, json),
         Command::Status { name, json } => status(&global, policy, name, json),
@@ -1638,6 +1713,7 @@ pub fn dispatch(command: Command) -> Result<i32> {
             action,
             extra_args,
         } => ssh(&global, policy, &name, action, extra_args),
+        Command::Proxy { name, action } => proxy(&global, &name, action),
         Command::Claude { name, args } => {
             run_interactive_tool(&global, policy, &name, "claude", args)
         }

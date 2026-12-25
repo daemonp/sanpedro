@@ -598,6 +598,7 @@ mod tests {
             net_config: None,
             clipboard: false,
             pipewire: false,
+            socks5_proxy: false,
             fido2: false,
             opencode_port: None,
             title_prefix: "[test] ".into(),

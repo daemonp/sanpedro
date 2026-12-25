@@ -9,10 +9,13 @@ use crate::krun_ffi::{
 use crate::lock::{VmLock, cleanup_stale_run_files, is_vm_locked, read_pid, write_pid};
 use crate::net::{NetBackend, build_guest_net_config, start_passt_sidecar};
 use crate::preflight::{preflight_check_krun, preflight_check_no_overlays};
+use crate::proxy::{ProxyGuard, ProxySidecarConfig};
 use crate::store::{ProjectPaths, custom_kernel_path, shared_fido_lock_path};
 use crate::userns::{load_host_userns_map, spawn_in_userns};
 use anyhow::{Context, Result, bail};
-use sanpedro_proto::boot::{BootConfig, CONTROL_VSOCK_PORT, FIDO_VSOCK_PORT, NetMode};
+use sanpedro_proto::boot::{
+    BootConfig, CONTROL_VSOCK_PORT, FIDO_VSOCK_PORT, NetMode, PROXY_VSOCK_PORT,
+};
 
 /// Kernel command line matching `libkrunfw5` defaults for custom ELF kernels.
 const CUSTOM_KERNEL_CMDLINE: &str = "reboot=k panic=-1 panic_print=0 nomodule console=hvc0 rootfstype=virtiofs rw quiet no-kvmapf init=/init.krun";
@@ -410,23 +413,30 @@ fn wait_forwarding_signals(child: &mut std::process::Child) -> Result<std::proce
     }
 }
 
-/// Wait for libkrun to bind `agent.sock`, then hand its ownership to the host
-/// supervisor's uid/gid and make it connectable from host uid 1000. Runs inside
-/// `__vm-krun` because libkrun binds the socket only after `start_enter`.
-fn spawn_agent_sock_fixup(agent_sock: PathBuf, host_uid: u32, host_gid: u32) {
+/// Wait for libkrun to bind a `listen=true` vsock Unix socket (e.g. `agent.sock`
+/// or `proxy.sock`), then hand its ownership to the host supervisor's uid/gid
+/// and apply `mode` so host processes can connect. Runs inside `__vm-krun`
+/// because libkrun binds the socket only after `start_enter`.
+fn spawn_vsock_sock_fixup(
+    sock: PathBuf,
+    label: &'static str,
+    mode: libc::mode_t,
+    host_uid: u32,
+    host_gid: u32,
+) {
     let spawned = thread::Builder::new()
-        .name("sanpedro-agent-sock-fixup".into())
+        .name(format!("sanpedro-{label}-fixup"))
         .spawn(move || {
-            let Ok(c_path) = CString::new(agent_sock.as_os_str().as_bytes()) else {
+            let Ok(c_path) = CString::new(sock.as_os_str().as_bytes()) else {
                 eprintln!(
-                    "[sanpedro] warning: agent.sock path contains NUL: {}",
-                    agent_sock.display()
+                    "[sanpedro] warning: {label} path contains NUL: {}",
+                    sock.display()
                 );
                 return;
             };
             let deadline = Instant::now() + Duration::from_secs(10);
             while Instant::now() < deadline {
-                match fs::symlink_metadata(&agent_sock) {
+                match fs::symlink_metadata(&sock) {
                     Ok(meta) if meta.file_type().is_socket() => {
                         // SAFETY: `c_path` is a valid NUL-terminated path.
                         let rc =
@@ -434,16 +444,16 @@ fn spawn_agent_sock_fixup(agent_sock: PathBuf, host_uid: u32, host_gid: u32) {
                         if rc != 0 {
                             let err = io::Error::last_os_error();
                             eprintln!(
-                                "[sanpedro] warning: failed to lchown agent.sock {} to {host_uid}:{host_gid}: {err}",
-                                agent_sock.display()
+                                "[sanpedro] warning: failed to lchown {label} {} to {host_uid}:{host_gid}: {err}",
+                                sock.display()
                             );
                         }
-                        let rc = unsafe { libc::chmod(c_path.as_ptr(), 0o660) };
+                        let rc = unsafe { libc::chmod(c_path.as_ptr(), mode) };
                         if rc != 0 {
                             let err = io::Error::last_os_error();
                             eprintln!(
-                                "[sanpedro] warning: failed to chmod agent.sock {} to 0660: {err}",
-                                agent_sock.display()
+                                "[sanpedro] warning: failed to chmod {label} {} to {mode:04o}: {err}",
+                                sock.display()
                             );
                         }
                         return;
@@ -453,12 +463,12 @@ fn spawn_agent_sock_fixup(agent_sock: PathBuf, host_uid: u32, host_gid: u32) {
                 thread::sleep(Duration::from_millis(20));
             }
             eprintln!(
-                "[sanpedro] warning: timed out after 10s waiting for agent.sock {} to appear",
-                agent_sock.display()
+                "[sanpedro] warning: timed out after 10s waiting for {label} {} to appear",
+                sock.display()
             );
         });
     if let Err(err) = spawned {
-        eprintln!("[sanpedro] warning: failed to start agent.sock permission watcher: {err}");
+        eprintln!("[sanpedro] warning: failed to start {label} permission watcher: {err}");
     }
 }
 
@@ -542,6 +552,25 @@ pub fn run_vm_in_process(
     };
     bail_if_startup_interrupted(proj)?;
 
+    let proxy_guard = if proj.proxy.enabled && proj.proxy.port > 0 {
+        let bind_ip: std::net::IpAddr = proj
+            .proxy
+            .bind
+            .parse()
+            .with_context(|| format!("invalid proxy.bind '{}'", proj.proxy.bind))?;
+        let guard = ProxyGuard::start(ProxySidecarConfig {
+            bind: bind_ip,
+            port: proj.proxy.port,
+            proxy_sock: paths.proxy_sock.clone(),
+            username: proj.proxy.username.clone(),
+            password: proj.proxy.password.clone(),
+        })?;
+        Some(guard)
+    } else {
+        None
+    };
+    bail_if_startup_interrupted(proj)?;
+
     let mut sidecar = SidecarGuard::empty();
     start_passt_sidecar(&plan.net, paths, &mut sidecar)?;
     bail_if_startup_interrupted(proj)?;
@@ -565,6 +594,7 @@ pub fn run_vm_in_process(
         .context("spawning __vm-krun inside host user namespace")?;
     let status = wait_forwarding_signals(&mut child)?;
 
+    drop(proxy_guard);
     drop(fido_broker);
     drop(sidecar);
     drop(cleanup);
@@ -632,6 +662,7 @@ pub fn run_krun_in_userns(
         nameservers
             .retain(|ns| !matches!(ns.parse::<std::net::IpAddr>(), Ok(std::net::IpAddr::V6(_))));
     }
+    let proxy_enabled = proj.proxy.enabled && proj.proxy.port > 0;
     let boot_cfg = BootConfig {
         project_name: proj.name.clone(),
         hostname: format!("sanpedro-{}", proj.name),
@@ -644,6 +675,7 @@ pub fn run_krun_in_userns(
         opencode_port: Some(proj.opencode.port),
         net_config: build_guest_net_config(proj),
         pipewire: proj.pipewire,
+        socks5_proxy: proxy_enabled,
         title_prefix: proj.window.title_prefix.clone(),
         nameservers,
         env: proj.env.clone(),
@@ -687,7 +719,25 @@ pub fn run_krun_in_userns(
 
     // libkrun binds `agent.sock` inside `start_enter`; this thread waits for it
     // and hands it to the host uid/gid with mode 0660.
-    spawn_agent_sock_fixup(paths.agent_sock.clone(), host_uid, host_gid);
+    spawn_vsock_sock_fixup(
+        paths.agent_sock.clone(),
+        "agent.sock",
+        0o660,
+        host_uid,
+        host_gid,
+    );
+
+    if proxy_enabled {
+        unlink_if_present(&paths.proxy_sock)?;
+        krun.add_vsock_port2(ctx_id, PROXY_VSOCK_PORT, &paths.proxy_sock, true)?;
+        spawn_vsock_sock_fixup(
+            paths.proxy_sock.clone(),
+            "proxy.sock",
+            0o600,
+            host_uid,
+            host_gid,
+        );
+    }
 
     if fido2_enabled {
         krun.add_vsock_port2(ctx_id, FIDO_VSOCK_PORT, &paths.fido_sock, false)?;
@@ -1083,6 +1133,7 @@ mod tests {
                 password: "pw".into(),
             },
             ssh: crate::config::SshConfig::default(),
+            proxy: crate::config::ProxyConfig::default(),
             window: WindowConfig {
                 class: "sanpedro-acme".into(),
                 title_prefix: "[acme] ".into(),
@@ -1107,6 +1158,7 @@ mod tests {
             agent_sock: run.join("agent.sock"),
             waypipe_sock: run.join("waypipe.sock"),
             fido_sock: run.join("fido.sock"),
+            proxy_sock: run.join("proxy.sock"),
             passt_sock: run.join("passt.sock"),
             passt_log: run.join("passt.log"),
             vm_lock: run.join("vm.lock"),

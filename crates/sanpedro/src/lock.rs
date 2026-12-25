@@ -120,6 +120,7 @@ pub fn cleanup_stale_run_files(run_dir: &Path) {
         "agent.sock",
         "waypipe.sock",
         "fido.sock",
+        "proxy.sock",
         "passt.sock",
         "vm.pid",
     ] {
@@ -225,6 +226,7 @@ mod tests {
             "agent.sock",
             "waypipe.sock",
             "fido.sock",
+            "proxy.sock",
             "passt.sock",
             "passt.log",
             "vm.pid",
@@ -239,6 +241,7 @@ mod tests {
         assert!(!run.join("agent.sock").exists());
         assert!(!run.join("waypipe.sock").exists());
         assert!(!run.join("fido.sock").exists());
+        assert!(!run.join("proxy.sock").exists());
         assert!(!run.join("passt.sock").exists());
         assert!(!run.join("vm.pid").exists());
         assert!(run.join("vm.lock").is_file());

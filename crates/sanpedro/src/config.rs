@@ -38,6 +38,8 @@ pub enum ConfigError {
     InvalidGuestPath(String),
     #[error("invalid network config: {0}")]
     InvalidNetworkConfig(String),
+    #[error("invalid proxy config: {0}")]
+    InvalidProxyConfig(String),
     #[error("failed to read randomness: {0}")]
     Random(String),
 }
@@ -65,6 +67,12 @@ fn default_opencode_port_base() -> u16 {
 }
 fn default_ssh_port_base() -> u16 {
     2221
+}
+fn default_proxy_port_base() -> u16 {
+    1081
+}
+fn default_proxy_bind() -> String {
+    "127.0.0.1".into()
 }
 fn default_true() -> bool {
     true
@@ -98,6 +106,8 @@ pub struct GlobalConfig {
     pub opencode_port_base: u16,
     #[serde(default = "default_ssh_port_base")]
     pub ssh_port_base: u16,
+    #[serde(default = "default_proxy_port_base")]
+    pub proxy_port_base: u16,
     #[serde(default)]
     pub mounts: Vec<MountSpec>,
 }
@@ -113,6 +123,7 @@ impl Default for GlobalConfig {
             default_display: default_display(),
             opencode_port_base: default_opencode_port_base(),
             ssh_port_base: default_ssh_port_base(),
+            proxy_port_base: default_proxy_port_base(),
             mounts: Vec::new(),
         }
     }
@@ -221,6 +232,33 @@ pub struct SshConfig {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ProxyConfig {
+    #[serde(default)]
+    pub enabled: bool,
+    #[serde(default = "default_proxy_bind")]
+    pub bind: String,
+    #[serde(default)]
+    pub port: u16,
+    #[serde(default)]
+    pub username: String,
+    #[serde(default)]
+    pub password: String,
+}
+
+impl Default for ProxyConfig {
+    fn default() -> Self {
+        Self {
+            enabled: false,
+            bind: default_proxy_bind(),
+            port: 0,
+            username: String::new(),
+            password: String::new(),
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(try_from = "RawProjectConfig")]
 pub struct ProjectConfig {
     pub name: String,
@@ -233,6 +271,7 @@ pub struct ProjectConfig {
     pub workspace_path: String,
     pub opencode: OpenCodeConfig,
     pub ssh: SshConfig,
+    pub proxy: ProxyConfig,
     pub window: WindowConfig,
     pub yubikey: YubiKeyConfig,
     pub network: NetworkConfig,
@@ -262,6 +301,8 @@ struct RawProjectConfig {
     #[serde(default)]
     ssh: SshConfig,
     #[serde(default)]
+    proxy: ProxyConfig,
+    #[serde(default)]
     window: WindowConfig,
     #[serde(default)]
     yubikey: YubiKeyConfig,
@@ -276,8 +317,12 @@ struct RawProjectConfig {
 impl TryFrom<RawProjectConfig> for ProjectConfig {
     type Error = ConfigError;
 
-    fn try_from(raw: RawProjectConfig) -> Result<Self, Self::Error> {
+    fn try_from(mut raw: RawProjectConfig) -> Result<Self, Self::Error> {
         validate_network_config(&raw.network)?;
+        if !raw.proxy.password.is_empty() && raw.proxy.username.is_empty() {
+            raw.proxy.username = "sanpedro".to_string();
+        }
+        validate_proxy_config(&raw.proxy)?;
         let class = if raw.window.class.is_empty() {
             format!("sanpedro-{}", raw.name)
         } else {
@@ -299,6 +344,7 @@ impl TryFrom<RawProjectConfig> for ProjectConfig {
             workspace_path: raw.workspace_path,
             opencode: raw.opencode,
             ssh: raw.ssh,
+            proxy: raw.proxy,
             window: WindowConfig {
                 class,
                 title_prefix,
@@ -399,6 +445,7 @@ pub fn load_project_config(path: &Path) -> Result<ProjectConfig, ConfigError> {
     })?;
     validate_project_name(&proj.name)?;
     validate_network_config(&proj.network)?;
+    validate_proxy_config(&proj.proxy)?;
     let home = host_home_dir();
     validate_workspace_path(&proj.workspace_path, &home)?;
     for m in &proj.mounts {
@@ -645,6 +692,37 @@ pub fn validate_network_config(net: &NetworkConfig) -> Result<(), ConfigError> {
                 )));
             }
         }
+    }
+    Ok(())
+}
+
+pub fn validate_proxy_config(proxy: &ProxyConfig) -> Result<(), ConfigError> {
+    if proxy.bind.parse::<IpAddr>().is_err() {
+        return Err(ConfigError::InvalidProxyConfig(format!(
+            "bind '{}' must be a valid IPv4 or IPv6 address",
+            proxy.bind
+        )));
+    }
+    if proxy.port != 0 && proxy.port < 1024 {
+        return Err(ConfigError::InvalidProxyConfig(format!(
+            "port {} must be >= 1024 (or 0 to auto-allocate)",
+            proxy.port
+        )));
+    }
+    if proxy.username.len() > 255 {
+        return Err(ConfigError::InvalidProxyConfig(
+            "username must be at most 255 bytes (RFC 1929)".into(),
+        ));
+    }
+    if proxy.password.len() > 255 {
+        return Err(ConfigError::InvalidProxyConfig(
+            "password must be at most 255 bytes (RFC 1929)".into(),
+        ));
+    }
+    if !proxy.password.is_empty() && proxy.username.is_empty() {
+        return Err(ConfigError::InvalidProxyConfig(
+            "username must be non-empty when password is set".into(),
+        ));
     }
     Ok(())
 }
@@ -989,6 +1067,8 @@ mod tests {
         assert_eq!(cfg.default_net, NetMode::Tsi);
         assert_eq!(cfg.default_display, DisplayMode::CrossDomain);
         assert_eq!(cfg.opencode_port_base, 4101);
+        assert_eq!(cfg.ssh_port_base, 2221);
+        assert_eq!(cfg.proxy_port_base, 1081);
         assert!(cfg.mounts.is_empty());
     }
 
@@ -1429,6 +1509,7 @@ password = "deadbeef"
                 password: "secret-password".into(),
             },
             ssh: SshConfig::default(),
+            proxy: ProxyConfig::default(),
             window: WindowConfig {
                 class: "custom-class".into(),
                 title_prefix: "custom ".into(),
@@ -1679,6 +1760,72 @@ password = "pw"
 tcp_forwards = ["-p /tmp/x"]
 "#;
         assert!(toml::from_str::<ProjectConfig>(raw).is_err());
+    }
+
+    #[test]
+    fn proxy_config_defaults_and_validation() {
+        let legacy = r#"
+name = "acme"
+[opencode]
+port = 4101
+password = "pw"
+"#;
+        let proj: ProjectConfig = toml::from_str(legacy).unwrap();
+        assert_eq!(proj.proxy, ProxyConfig::default());
+        assert!(!proj.proxy.enabled);
+        assert_eq!(proj.proxy.bind, "127.0.0.1");
+        assert_eq!(proj.proxy.port, 0);
+        assert!(proj.proxy.username.is_empty());
+        assert!(proj.proxy.password.is_empty());
+
+        // Setting password without username defaults username to "sanpedro".
+        let with_pw = r#"
+name = "acme"
+[opencode]
+port = 4101
+password = "pw"
+[proxy]
+enabled = true
+port = 1081
+password = "secret"
+"#;
+        let proj: ProjectConfig = toml::from_str(with_pw).unwrap();
+        assert!(proj.proxy.enabled);
+        assert_eq!(proj.proxy.bind, "127.0.0.1");
+        assert_eq!(proj.proxy.port, 1081);
+        assert_eq!(proj.proxy.username, "sanpedro");
+        assert_eq!(proj.proxy.password, "secret");
+
+        // Invalid bind IP is rejected.
+        let bad_bind = r#"
+name = "acme"
+[opencode]
+port = 4101
+password = "pw"
+[proxy]
+bind = "not-an-ip"
+"#;
+        assert!(toml::from_str::<ProjectConfig>(bad_bind).is_err());
+
+        // Privileged port (< 1024) is rejected.
+        let low_port = r#"
+name = "acme"
+[opencode]
+port = 4101
+password = "pw"
+[proxy]
+port = 80
+"#;
+        assert!(toml::from_str::<ProjectConfig>(low_port).is_err());
+
+        // Direct validation rejects empty username when password is set.
+        assert!(
+            validate_proxy_config(&ProxyConfig {
+                password: "secret".into(),
+                ..ProxyConfig::default()
+            })
+            .is_err()
+        );
     }
 
     #[test]
