@@ -936,6 +936,11 @@ pub fn start_vm(
             {
                 eprintln!("warning: opencode autostart failed: {err}");
             }
+            if proj.ssh.enabled
+                && let Err(err) = crate::ssh::start_ssh_service(proj, paths)
+            {
+                eprintln!("warning: sshd autostart failed: {err}");
+            }
             return Ok(());
         }
         thread::sleep(Duration::from_millis(100));
@@ -1077,6 +1082,7 @@ mod tests {
                 port: 4101,
                 password: "pw".into(),
             },
+            ssh: crate::config::SshConfig::default(),
             window: WindowConfig {
                 class: "sanpedro-acme".into(),
                 title_prefix: "[acme] ".into(),

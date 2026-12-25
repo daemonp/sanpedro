@@ -63,6 +63,9 @@ fn default_display() -> DisplayMode {
 fn default_opencode_port_base() -> u16 {
     4101
 }
+fn default_ssh_port_base() -> u16 {
+    2221
+}
 fn default_true() -> bool {
     true
 }
@@ -93,6 +96,8 @@ pub struct GlobalConfig {
     pub default_display: DisplayMode,
     #[serde(default = "default_opencode_port_base")]
     pub opencode_port_base: u16,
+    #[serde(default = "default_ssh_port_base")]
+    pub ssh_port_base: u16,
     #[serde(default)]
     pub mounts: Vec<MountSpec>,
 }
@@ -107,6 +112,7 @@ impl Default for GlobalConfig {
             default_net: default_net(),
             default_display: default_display(),
             opencode_port_base: default_opencode_port_base(),
+            ssh_port_base: default_ssh_port_base(),
             mounts: Vec::new(),
         }
     }
@@ -203,6 +209,17 @@ impl Default for NetworkConfig {
     }
 }
 
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(deny_unknown_fields)]
+pub struct SshConfig {
+    #[serde(default)]
+    pub enabled: bool,
+    #[serde(default)]
+    pub port: u16,
+    #[serde(default)]
+    pub authorized_keys: Vec<String>,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(try_from = "RawProjectConfig")]
 pub struct ProjectConfig {
@@ -215,6 +232,7 @@ pub struct ProjectConfig {
     pub pipewire: bool,
     pub workspace_path: String,
     pub opencode: OpenCodeConfig,
+    pub ssh: SshConfig,
     pub window: WindowConfig,
     pub yubikey: YubiKeyConfig,
     pub network: NetworkConfig,
@@ -241,6 +259,8 @@ struct RawProjectConfig {
     #[serde(default)]
     workspace_path: String,
     opencode: OpenCodeConfig,
+    #[serde(default)]
+    ssh: SshConfig,
     #[serde(default)]
     window: WindowConfig,
     #[serde(default)]
@@ -278,6 +298,7 @@ impl TryFrom<RawProjectConfig> for ProjectConfig {
             pipewire: raw.pipewire,
             workspace_path: raw.workspace_path,
             opencode: raw.opencode,
+            ssh: raw.ssh,
             window: WindowConfig {
                 class,
                 title_prefix,
@@ -1407,6 +1428,7 @@ password = "deadbeef"
                 port: 4109,
                 password: "secret-password".into(),
             },
+            ssh: SshConfig::default(),
             window: WindowConfig {
                 class: "custom-class".into(),
                 title_prefix: "custom ".into(),

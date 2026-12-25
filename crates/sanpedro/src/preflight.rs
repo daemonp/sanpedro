@@ -506,6 +506,7 @@ mod tests {
                 port: 4101,
                 password: "pw".into(),
             },
+            ssh: crate::config::SshConfig::default(),
             window: WindowConfig {
                 class: "sanpedro-acme".into(),
                 title_prefix: "[acme] ".into(),
