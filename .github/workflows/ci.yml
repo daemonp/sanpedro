@@ -43,5 +43,5 @@ jobs:
         run: cargo build --locked -p sanpedro-agent --target x86_64-unknown-linux-musl --release
       - name: Lint scripts and guest configs
         run: |
-          bash -n kernel/build.sh rootfs/build.sh tests/e2e_smoke.sh
+          bash -n kernel/build.sh rootfs/build.sh tests/e2e_smoke.sh pkg/publish-aur.sh pkg/arch/PKGBUILD pkg/arch-bin/PKGBUILD
           python3 -c 'import json; json.load(open("rootfs/opencode-default.json"))'

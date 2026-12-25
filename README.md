@@ -129,6 +129,10 @@ rootfs/
 kernel/
 ├── Containerfile           Builds libkrun/linux v5.6.4-6.12.115 w/ HID/UHID + WireGuard/nftables
 └── build.sh                Shallow git clone + archive fetch (cached in ~/.cache/sanpedro/kernel/)
+pkg/
+├── arch/PKGBUILD           Arch Linux / AUR build-from-source package (`sanpedro`)
+├── arch-bin/PKGBUILD       Arch Linux / AUR pre-compiled package (`sanpedro-bin`)
+└── publish-aur.sh          Generates checksums + `.SRCINFO` and publishes both AUR packages
 tests/
 └── e2e_smoke.sh            End-to-end multi-VM smoke test (isolation, RO mounts, opencode, Hyprland)
 .agents/skills/
@@ -150,7 +154,29 @@ Run `sanpedro doctor` at any time to verify host prerequisites in one pass.
 
 ---
 
-## Building
+## Installing
+
+### Arch Linux (AUR)
+
+Install the pre-compiled package (no Rust toolchain required) or build from source:
+
+```bash
+# Pre-compiled (includes host CLI, static musl guest agent, rootfs/kernel build assets, and shell completions)
+yay -S sanpedro-bin
+
+# Or build from source
+yay -S sanpedro
+```
+
+Then verify host prerequisites and build the base guest rootfs and custom kernel:
+
+```bash
+sanpedro doctor
+sanpedro image build
+sanpedro kernel build
+```
+
+### Building from Source
 
 ```bash
 # Build host CLI (and run checks)

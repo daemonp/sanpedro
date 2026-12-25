@@ -22,20 +22,50 @@ if ! [[ "${COMPRESS_LEVEL}" =~ ^[0-9]+$ ]] || (( COMPRESS_LEVEL < 0 || COMPRESS_
     exit 1
 fi
 
-echo "[sanpedro-build] Building static musl sanpedro-agent and host sanpedro CLI..."
-cargo build --manifest-path "${REPO_ROOT}/Cargo.toml" \
-    --release --target x86_64-unknown-linux-musl -p sanpedro-agent
-cargo build --manifest-path "${REPO_ROOT}/Cargo.toml" \
-    --release -p sanpedro
+if [[ -f "${REPO_ROOT}/Cargo.toml" && -z "${SANPEDRO_AGENT_BIN:-}" ]]; then
+    echo "[sanpedro-build] Building static musl sanpedro-agent and host sanpedro CLI..."
+    cargo build --manifest-path "${REPO_ROOT}/Cargo.toml" \
+        --release --target x86_64-unknown-linux-musl -p sanpedro-agent
+    cargo build --manifest-path "${REPO_ROOT}/Cargo.toml" \
+        --release -p sanpedro
 
-AGENT_BIN="${TARGET_DIR}/x86_64-unknown-linux-musl/release/sanpedro-agent"
-SANPEDRO_BIN="${TARGET_DIR}/release/sanpedro"
-if [[ ! -x "${AGENT_BIN}" ]]; then
-    echo "error: expected static agent at ${AGENT_BIN}" >&2
+    AGENT_BIN="${TARGET_DIR}/x86_64-unknown-linux-musl/release/sanpedro-agent"
+    SANPEDRO_BIN="${SANPEDRO_BIN:-${TARGET_DIR}/release/sanpedro}"
+else
+    # Packaged/system-installed mode (e.g. /usr/share/sanpedro/rootfs/build.sh
+    # paired with /usr/lib/sanpedro/sanpedro-agent and /usr/bin/sanpedro).
+    AGENT_BIN="${SANPEDRO_AGENT_BIN:-}"
+    if [[ -z "${AGENT_BIN}" ]]; then
+        for cand in \
+            "${SCRIPT_DIR}/../../../lib/sanpedro/sanpedro-agent" \
+            "/usr/lib/sanpedro/sanpedro-agent"; do
+            if [[ -x "${cand}" ]]; then
+                AGENT_BIN="${cand}"
+                break
+            fi
+        done
+    fi
+    SANPEDRO_BIN="${SANPEDRO_BIN:-}"
+    if [[ -z "${SANPEDRO_BIN}" ]]; then
+        for cand in \
+            "${SCRIPT_DIR}/../../../bin/sanpedro" \
+            "$(command -v sanpedro 2>/dev/null || true)" \
+            "/usr/bin/sanpedro"; do
+            if [[ -n "${cand}" && -x "${cand}" ]]; then
+                SANPEDRO_BIN="${cand}"
+                break
+            fi
+        done
+    fi
+    echo "[sanpedro-build] Using prebuilt sanpedro-agent (${AGENT_BIN:-missing}) and sanpedro (${SANPEDRO_BIN:-missing})..."
+fi
+
+if [[ -z "${AGENT_BIN}" || ! -x "${AGENT_BIN}" ]]; then
+    echo "error: expected static agent at ${AGENT_BIN:-/usr/lib/sanpedro/sanpedro-agent} (set SANPEDRO_AGENT_BIN)" >&2
     exit 1
 fi
-if [[ ! -x "${SANPEDRO_BIN}" ]]; then
-    echo "error: expected sanpedro binary at ${SANPEDRO_BIN}" >&2
+if [[ -z "${SANPEDRO_BIN}" || ! -x "${SANPEDRO_BIN}" ]]; then
+    echo "error: expected sanpedro binary at ${SANPEDRO_BIN:-/usr/bin/sanpedro} (set SANPEDRO_BIN)" >&2
     exit 1
 fi
 
@@ -142,10 +172,17 @@ podman export "${CID}" \
 # Verify critical guest binaries, then defrag inside the same userns: Arch Linux
 # ships /etc/sudoers.d as mode 0750 owned by 0:0 (100000:100000 after userns
 # extraction), so host HOST_UID would get EACCES traversing it unprivileged.
+BUILD_REV="$(git -C "${REPO_ROOT}" rev-parse --short HEAD 2>/dev/null || true)"
+if [[ -z "${BUILD_REV}" ]]; then
+    BUILD_VER="$("${SANPEDRO_BIN}" --version 2>/dev/null | awk '{print $2}' || true)"
+    BUILD_REV="${BUILD_VER:+v${BUILD_VER}}"
+    BUILD_REV="${BUILD_REV:-unknown}"
+fi
+
 "${SANPEDRO_BIN}" __userns-exec -- bash -s -- \
     "${STAGING_DIR}" "${COMPRESS_LEVEL}" "${IS_BTRFS}" "${WITH_OMARCHY_REPO}" \
     "$(date -u +%Y-%m-%dT%H:%M:%SZ)" \
-    "$(git -C "${REPO_ROOT}" rev-parse --short HEAD 2>/dev/null || echo unknown)" <<'VERIFY_EOF'
+    "${BUILD_REV}" <<'VERIFY_EOF'
     set -euo pipefail
     staging="$1"
     compress_level="$2"

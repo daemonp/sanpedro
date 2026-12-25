@@ -40,43 +40,59 @@ use std::net::{IpAddr, Ipv4Addr, UdpSocket};
 use std::path::{Path, PathBuf};
 use std::process::Command as ProcCommand;
 
-fn locate_build_script() -> Result<PathBuf> {
-    if let Ok(path) = std::env::var("SANPEDRO_BUILD_SCRIPT") {
+fn locate_script_with(
+    env_var: &str,
+    rel_path: &str,
+    exe_path: Option<&Path>,
+    manifest_dir: &Path,
+) -> Result<PathBuf> {
+    if let Ok(path) = std::env::var(env_var) {
         let candidate = PathBuf::from(path);
         if candidate.is_file() {
             return Ok(candidate);
         }
     }
-    let cwd_candidate = PathBuf::from("rootfs/build.sh");
+    let cwd_candidate = PathBuf::from(rel_path);
     if cwd_candidate.is_file() {
         return Ok(cwd_candidate);
     }
-    let manifest_candidate =
-        PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../rootfs/build.sh");
-    if manifest_candidate.is_file() {
-        return Ok(manifest_candidate);
-    }
-    bail!("could not locate rootfs/build.sh (set SANPEDRO_BUILD_SCRIPT or run from repo root)")
-}
-
-fn locate_kernel_build_script() -> Result<PathBuf> {
-    if let Ok(path) = std::env::var("SANPEDRO_KERNEL_BUILD_SCRIPT") {
-        let candidate = PathBuf::from(path);
-        if candidate.is_file() {
-            return Ok(candidate);
+    // Packaged installation: e.g. /usr/bin/sanpedro -> /usr/share/sanpedro/<rel_path>
+    if let Some(prefix) = exe_path.and_then(|p| p.parent()).and_then(|p| p.parent()) {
+        let sibling_candidate = prefix.join("share/sanpedro").join(rel_path);
+        if sibling_candidate.is_file() {
+            return Ok(sibling_candidate);
         }
     }
-    let cwd_candidate = PathBuf::from("kernel/build.sh");
-    if cwd_candidate.is_file() {
-        return Ok(cwd_candidate);
+    let system_candidate = Path::new("/usr/share/sanpedro").join(rel_path);
+    if system_candidate.is_file() {
+        return Ok(system_candidate);
     }
-    let manifest_candidate =
-        PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../kernel/build.sh");
+    let manifest_candidate = manifest_dir.join("../..").join(rel_path);
     if manifest_candidate.is_file() {
         return Ok(manifest_candidate);
     }
     bail!(
-        "could not locate kernel/build.sh (set SANPEDRO_KERNEL_BUILD_SCRIPT or run from repo root)"
+        "could not locate {rel_path} (set {env_var}, install sanpedro assets, or run from repo root)"
+    )
+}
+
+fn locate_build_script() -> Result<PathBuf> {
+    let exe = std::env::current_exe().ok();
+    locate_script_with(
+        "SANPEDRO_BUILD_SCRIPT",
+        "rootfs/build.sh",
+        exe.as_deref(),
+        Path::new(env!("CARGO_MANIFEST_DIR")),
+    )
+}
+
+fn locate_kernel_build_script() -> Result<PathBuf> {
+    let exe = std::env::current_exe().ok();
+    locate_script_with(
+        "SANPEDRO_KERNEL_BUILD_SCRIPT",
+        "kernel/build.sh",
+        exe.as_deref(),
+        Path::new(env!("CARGO_MANIFEST_DIR")),
     )
 }
 
@@ -1971,5 +1987,46 @@ mod tests {
             resolve_log_path(&paths, "notify").unwrap(),
             paths.home.join(".local/state/sanpedro/notify.log")
         );
+    }
+
+    #[test]
+    fn locate_script_resolves_packaged_prefix_before_manifest_fallback() {
+        let tmp = tempfile::tempdir().unwrap();
+        let fake_exe = tmp.path().join("bin/sanpedro");
+        let packaged_script = tmp.path().join("share/sanpedro/rootfs/build.sh");
+        std::fs::create_dir_all(fake_exe.parent().unwrap()).unwrap();
+        std::fs::create_dir_all(packaged_script.parent().unwrap()).unwrap();
+        std::fs::write(&fake_exe, b"").unwrap();
+        std::fs::write(&packaged_script, b"#!/bin/sh\n").unwrap();
+
+        let missing_manifest = tmp.path().join("no-such-manifest/crates/sanpedro");
+        let found = locate_script_with(
+            "SANPEDRO_TEST_NONEXISTENT_BUILD_SCRIPT",
+            "rootfs/build.sh",
+            Some(&fake_exe),
+            &missing_manifest,
+        )
+        .unwrap();
+        // When run from the repo root, cwd `./rootfs/build.sh` takes precedence;
+        // otherwise the sibling `<prefix>/share/sanpedro/rootfs/build.sh` wins.
+        if Path::new("rootfs/build.sh").is_file() {
+            assert_eq!(found, PathBuf::from("rootfs/build.sh"));
+        } else {
+            assert_eq!(found, packaged_script);
+        }
+
+        // With a unique relative path absent from cwd & /usr/share/sanpedro,
+        // the sibling `<prefix>/share/sanpedro/...` path is always chosen.
+        let unique_script = tmp.path().join("share/sanpedro/custom/test-build.sh");
+        std::fs::create_dir_all(unique_script.parent().unwrap()).unwrap();
+        std::fs::write(&unique_script, b"#!/bin/sh\n").unwrap();
+        let found_unique = locate_script_with(
+            "SANPEDRO_TEST_NONEXISTENT_BUILD_SCRIPT",
+            "custom/test-build.sh",
+            Some(&fake_exe),
+            &missing_manifest,
+        )
+        .unwrap();
+        assert_eq!(found_unique, unique_script);
     }
 }
