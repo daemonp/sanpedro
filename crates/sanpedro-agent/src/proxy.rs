@@ -686,13 +686,50 @@ mod tests {
         proxy_handle.join().unwrap();
     }
 
+    /// Reserve an ephemeral loopback TCP port without calling `listen()`.
+    ///
+    /// Keeping the bound fd open prevents the kernel from reassigning the port
+    /// to parallel tests or outbound ephemeral sockets, while ensuring any
+    /// `connect()` to it fails deterministically with `ECONNREFUSED`.
+    fn reserve_closed_loopback_port() -> (u16, OwnedFd) {
+        // SAFETY: creating a plain AF_INET TCP socket with CLOEXEC.
+        let fd = unsafe { libc::socket(libc::AF_INET, libc::SOCK_STREAM | SOCK_CLOEXEC, 0) };
+        assert!(fd >= 0, "socket failed: {}", io::Error::last_os_error());
+        // SAFETY: `fd` is a newly created unique descriptor owned by us.
+        let owned = unsafe { OwnedFd::from_raw_fd(fd) };
+
+        let mut addr: libc::sockaddr_in = unsafe { std::mem::zeroed() };
+        addr.sin_family = libc::AF_INET as libc::sa_family_t;
+        addr.sin_addr.s_addr = u32::from_ne_bytes([127, 0, 0, 1]);
+        addr.sin_port = 0;
+
+        // SAFETY: `addr` is a properly initialized `sockaddr_in`.
+        let rc = unsafe {
+            libc::bind(
+                owned.as_raw_fd(),
+                (&raw const addr).cast::<libc::sockaddr>(),
+                std::mem::size_of::<libc::sockaddr_in>() as libc::socklen_t,
+            )
+        };
+        assert_eq!(rc, 0, "bind failed: {}", io::Error::last_os_error());
+
+        let mut bound: libc::sockaddr_in = unsafe { std::mem::zeroed() };
+        let mut len = std::mem::size_of::<libc::sockaddr_in>() as libc::socklen_t;
+        // SAFETY: `bound` is valid writable storage of size `len`.
+        let rc = unsafe {
+            libc::getsockname(
+                owned.as_raw_fd(),
+                (&raw mut bound).cast::<libc::sockaddr>(),
+                &raw mut len,
+            )
+        };
+        assert_eq!(rc, 0, "getsockname failed: {}", io::Error::last_os_error());
+        (u16::from_be(bound.sin_port), owned)
+    }
+
     #[test]
     fn socks5_reports_connection_refused() {
-        // Bind and immediately drop a listener to obtain a closed loopback port.
-        let closed_port = {
-            let l = TcpListener::bind("127.0.0.1:0").unwrap();
-            l.local_addr().unwrap().port()
-        };
+        let (closed_port, _reserved_sock) = reserve_closed_loopback_port();
         let (proxy_addr, proxy_handle) = spawn_tcp_socks5_once();
         let mut client = TcpStream::connect(proxy_addr).unwrap();
         client.write_all(&[0x05, 0x01, 0x00]).unwrap();
