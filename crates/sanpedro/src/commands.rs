@@ -156,6 +156,7 @@ struct ProjectStatusJson {
     proxy_enabled: bool,
     proxy_bind: String,
     proxy_port: u16,
+    notifications_enabled: bool,
     yubikey_fido2: bool,
     rootfs_outdated: bool,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -196,6 +197,7 @@ fn collect_project_status(
         proxy_enabled: proj.proxy.enabled,
         proxy_bind: proj.proxy.bind.clone(),
         proxy_port: proj.proxy.port,
+        notifications_enabled: proj.notifications.enabled && proj.display != DisplayMode::None,
         yubikey_fido2: proj.yubikey.fido2,
         rootfs_outdated: is_rootfs_outdated(global, paths),
         uptime_secs: None,
@@ -290,6 +292,14 @@ fn print_project_status_human(st: &ProjectStatusJson) {
         );
     }
     println!("YubiKey:   fido2={}", st.yubikey_fido2);
+    println!(
+        "Notifications: {}",
+        if st.notifications_enabled {
+            "enabled"
+        } else {
+            "disabled"
+        }
+    );
 
     if let Some(uptime) = st.uptime_secs {
         println!("Uptime:    {uptime}s");
@@ -376,6 +386,7 @@ fn init(
     ssh: bool,
     raw_ssh_keys: Vec<String>,
     proxy: bool,
+    no_notifications: bool,
 ) -> Result<i32> {
     let mounts: Vec<MountSpec> = raw_mounts
         .iter()
@@ -403,6 +414,7 @@ fn init(
             ssh_enabled,
             ssh_authorized_keys,
             proxy_enabled: proxy,
+            no_notifications,
         },
     )?;
     if proj.ssh.enabled {
@@ -1668,6 +1680,7 @@ pub fn dispatch(command: Command) -> Result<i32> {
             ssh,
             ssh_keys,
             proxy,
+            no_notifications,
         } => init(
             &global,
             &name,
@@ -1680,6 +1693,7 @@ pub fn dispatch(command: Command) -> Result<i32> {
             ssh,
             ssh_keys,
             proxy,
+            no_notifications,
         ),
         Command::List { json } => list(&global, json),
         Command::Status { name, json } => status(&global, policy, name, json),
@@ -1806,5 +1820,18 @@ mod tests {
         let (argv, auto_url) = opencode_pair_args(4102, None, false, false, None);
         assert_eq!(auto_url, None);
         assert_eq!(argv, vec!["opencode", "pair"]);
+    }
+
+    #[test]
+    fn resolve_log_path_supports_notify_stream() {
+        let global = GlobalConfig {
+            data_dir: "/tmp/sanpedro-test-logs".into(),
+            ..GlobalConfig::default()
+        };
+        let paths = ProjectPaths::for_project(&global, "acme", None);
+        assert_eq!(
+            resolve_log_path(&paths, "notify").unwrap(),
+            paths.home.join(".local/state/sanpedro/notify.log")
+        );
     }
 }

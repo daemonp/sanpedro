@@ -29,8 +29,10 @@ Host (Linux / Wayland)
 │   ├── optionally runs Waypipe sidecar on vsock:5001 (display = "waypipe")
 │   ├── runs FIDO2 CTAP2 HID broker on vsock:5002 <-> host /dev/hidraw*
 │   │   (serialized across all VMs via ~/.local/share/sanpedro/run/fido2.lock)
-│   └── optionally runs host SOCKS5 proxy sidecar on vsock:5003 (run/proxy.sock)
-│       sharing the jail's network/VPN/DNS stack with the host (RFC 1929 auth on host)
+│   ├── optionally runs host SOCKS5 proxy sidecar on vsock:5003 (run/proxy.sock)
+│   │   sharing the jail's network/VPN/DNS stack with the host (RFC 1929 auth on host)
+│   └── runs desktop notification broker on vsock:5004 (run/notify.sock)
+│       forwarding guest `org.freedesktop.Notifications` with anti-spoofing & rate limiting
 │
 └── libkrun microVM (per project)
     ├── Kernel: ~/.local/share/sanpedro/kernel/vmlinux (custom 6.12.115 w/ UHID+HIDRAW)
@@ -49,7 +51,8 @@ Host (Linux / Wayland)
         │   ├── ~/.config/opencode/opencode.json  (browse MCP + opencode-agy-auth)
         │   ├── ~/.config/opencode/service.json   (hostname=0.0.0.0, port=<assigned>)
         │   └── ~/.zshrc + ~/.oh-my-zsh -> /usr/share/oh-my-zsh
-        ├── starts session dbus-daemon & display bridge (sommelier or waypipe)
+        ├── starts session dbus-daemon, notification forwarder (`__notify-daemon` -> vsock:5004)
+        │   & display bridge (sommelier or waypipe)
         ├── registers virtual UHID FIDO2 device (`1050:0407`) when enabled
         ├── runs enabled XDG .desktop autostart entries when display_ready = true
         ├── optionally serves RFC 1928 SOCKS5 CONNECT proxy on vsock:5003
@@ -64,6 +67,7 @@ Host (Linux / Wayland)
 | `5001` | `WAYPIPE_VSOCK_PORT` | Optional Waypipe display forwarding (`display = "waypipe"`) |
 | `5002` | `FIDO_VSOCK_PORT` | Guest `/dev/uhid` ↔ host CTAP2 HID broker (`run/fido.sock`) |
 | `5003` | `PROXY_VSOCK_PORT` | Opt-in host TCP → guest RFC 1928 SOCKS5 proxy (`run/proxy.sock`), bypassing guest IP kill-switches |
+| `5004` | `NOTIFY_VSOCK_PORT` | Guest `org.freedesktop.Notifications` → host sanitized desktop notification broker (`run/notify.sock`) |
 
 ---
 
@@ -77,6 +81,7 @@ crates/
 │       ├── boot.rs         BootConfig, DisplayMode, NetMode, vsock port constants
 │       ├── codec.rs        Length-prefixed JSON framing & base64 helpers
 │       ├── fido.rs         FIDO2 HID report descriptor, CTAPHID framing & assembler
+│       ├── notify.rs       Desktop notification JSON frame types & bounded 16 KiB framing
 │       └── rpc.rs          ClientMessage, ServerMessage, ServiceAction, PtySize
 ├── sanpedro-agent/            Static musl guest init & RPC daemon (/init.sanpedro)
 │   └── src/
@@ -87,6 +92,7 @@ crates/
 │       ├── exec.rs         Piped and PTY command execution
 │       ├── fido.rs         /dev/uhid virtual FIDO2 device & vsock:5002 relay
 │       ├── mounts.rs       Virtual FS + virtiofs/overlay mount setup
+│       ├── notify.rs       Pure-Rust `org.freedesktop.Notifications` D-Bus daemon -> vsock:5004
 │       ├── proxy.rs        Guest RFC 1928 SOCKS5 server over vsock:5003
 │       ├── reaper.rs       Child process reaper (waitpid -1)
 │       ├── server.rs       vsock:5000 listener & request dispatch
@@ -104,6 +110,7 @@ crates/
         ├── krun_ffi.rs     Dynamic libkrun bindings via libloading
         ├── lock.rs         Exclusive vm.lock flock & stale run-file cleanup
         ├── net.rs          Network backend planning (`tsi` and `passt` sidecar)
+        ├── notify.rs       Host notification broker (sanitization, anti-spoofing, rate limit, ID map)
         ├── preflight.rs    Pre-boot validation (kernel, libkrun, mounts, display, passt/waypipe)
         ├── proxy.rs        Host TCP SOCKS5 sidecar (RFC 1929 auth + vsock:5003 relay)
         ├── ssh.rs          Opt-in unprivileged guest sshd config, key management & client config
@@ -136,7 +143,7 @@ tests/
 - Rootless `podman` (for building the base rootfs and custom kernel)
 - `btrfs` filesystem recommended at `~/.local/share/sanpedro` (falls back to plain directories)
 - Rust toolchain with `x86_64-unknown-linux-musl` target installed
-- Optional: `passt` (for `net = "passt"` / in-jail WireGuard), `waypipe` (for `display = "waypipe"`), Wayland compositor (e.g. Hyprland), `notify-send` (for YubiKey touch prompts), `opencode` (for `attach`), `jq`/`curl`/`flock` (for `tests/e2e_smoke.sh`)
+- Optional: `passt` (for `net = "passt"` / in-jail WireGuard), `waypipe` (for `display = "waypipe"`), Wayland compositor (e.g. Hyprland), `notify-send` (for guest desktop notifications & YubiKey touch prompts), `opencode` (for `attach`), `jq`/`curl`/`flock` (for `tests/e2e_smoke.sh`)
 
 Run `sanpedro doctor` at any time to verify host prerequisites in one pass.
 
@@ -225,7 +232,7 @@ sanpedro acme edit
 | `sanpedro doctor [--json]` | Verify host prerequisites (KVM, libkrun, userns, btrfs, kernel, rootfs, Wayland, YubiKey) |
 | `sanpedro image build` | Build/rebuild the base Arch rootfs (`~/.local/share/sanpedro/rootfs/base`) |
 | `sanpedro kernel build` | Build the custom UHID + WireGuard/nftables kernel (`~/.local/share/sanpedro/kernel/vmlinux`) |
-| `sanpedro init <name> [--workspace DIR] [--net MODE] [--display MODE] [--cpus N] [--ram MIB] [--mount H:G[:ro\|rw]] [--ssh] [--ssh-key KEY] [--proxy]` | Create a new microVM jail (alias: `new`) |
+| `sanpedro init <name> [--workspace DIR] [--net MODE] [--display MODE] [--cpus N] [--ram MIB] [--mount H:G[:ro\|rw]] [--ssh] [--ssh-key KEY] [--proxy] [--no-notifications]` | Create a new microVM jail (alias: `new`) |
 | `sanpedro ls [--json]` | List jails, running state, backends, and OpenCode ports (alias: `list`) |
 | `sanpedro status [--json]` | Detailed status for all jails |
 | `sanpedro gc [--dry-run] [--no-podman]` | Remove stale `rootfs.prev` / staging trees and prune dangling Podman images |
@@ -245,7 +252,7 @@ sanpedro acme edit
 | `sanpedro <jail> stop [--force]` | Gracefully shut down (or force-terminate) a running jail |
 | `sanpedro <jail> restart [--force]` | Stop (if running) and start a jail |
 | `sanpedro <jail> status [--json]` | Detailed status, uptime, services, and active jobs |
-| `sanpedro <jail> logs [stream] [-n N] [-f] [--list]` | View or follow host/guest logs (`console`, `supervisor`, `passt`, `waypipe`, `display`, `dbus`, `pipewire`, `opencode`, `chromium`, ...) |
+| `sanpedro <jail> logs [stream] [-n N] [-f] [--list]` | View or follow host/guest logs (`console`, `supervisor`, `passt`, `waypipe`, `display`, `dbus`, `notify`, `pipewire`, `opencode`, `chromium`, ...) |
 | `sanpedro <jail> chrome [url]` | Launch isolated Chromium on Wayland (`--class=sanpedro-<jail>`) |
 | `sanpedro <jail> term [-- <cmd>...]` | Launch Ghostty on Wayland (alias: `ghostty`) |
 | `sanpedro <jail> autostart list \| enable <target> \| disable <target>` | Manage guest XDG `.desktop` autostart entries |
@@ -317,6 +324,9 @@ port = 1081                 # auto-allocated from global proxy_port_base (1081, 
 username = ""               # optional RFC 1929 auth username (defaults to "sanpedro" if password is set)
 password = ""               # optional RFC 1929 auth password (enforced on host sidecar; never in BootConfig)
 
+[notifications]
+enabled = true              # forward guest org.freedesktop.Notifications over vsock:5004 (when display != "none")
+
 [window]
 class = "sanpedro-acme"
 title_prefix = "[acme] "
@@ -355,7 +365,7 @@ San Pedro refuses to mount these host directories wholesale (even read-only) in 
 - `~/.config/gh`
 - `~/.config/chromium`
 
-Sensitive files (`project.toml`, `fido.sock`, `fido2.lock`, `proxy.sock`, `waypipe.sock`, `passt.sock`, seeded `opencode.json` and `service.json`) use `0600` permissions inside `0700` runtime directories. The FIDO2 broker enforces a strict CTAPHID/CTAP2 allowlist (blocking legacy CTAP1/U2F, `LOCK`, `authenticatorReset`, `setPIN`/`changePIN`, `CredentialManagement`, and duplicate CBOR map keys). Optional SOCKS5 proxy credentials stay strictly on the host sidecar and are never written to `sanpedro-boot.json`.
+Sensitive files (`project.toml`, `fido.sock`, `fido2.lock`, `proxy.sock`, `notify.sock`, `waypipe.sock`, `passt.sock`, seeded `opencode.json` and `service.json`) use `0600` permissions inside `0700` runtime directories. The FIDO2 broker enforces a strict CTAPHID/CTAP2 allowlist (blocking legacy CTAP1/U2F, `LOCK`, `authenticatorReset`, `setPIN`/`changePIN`, `CredentialManagement`, and duplicate CBOR map keys). Optional SOCKS5 proxy credentials stay strictly on the host sidecar and are never written to `sanpedro-boot.json`. Desktop notifications never expose the host session D-Bus to the guest: only structured JSON frames traverse `vsock:5004` (`MAX_NOTIFY_FRAME_BYTES = 16 KiB`), with strict control-character stripping, icon-name allowlisting, mandatory jail identity prefixing (`[jail]`), per-jail `replaces_id` isolation, and token-bucket rate limiting on the host.
 
 ---
 

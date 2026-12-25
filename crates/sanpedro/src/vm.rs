@@ -8,13 +8,15 @@ use crate::krun_ffi::{
 };
 use crate::lock::{VmLock, cleanup_stale_run_files, is_vm_locked, read_pid, write_pid};
 use crate::net::{NetBackend, build_guest_net_config, start_passt_sidecar};
+use crate::notify::{NotifyBrokerConfig, NotifyBrokerGuard};
 use crate::preflight::{preflight_check_krun, preflight_check_no_overlays};
 use crate::proxy::{ProxyGuard, ProxySidecarConfig};
 use crate::store::{ProjectPaths, custom_kernel_path, shared_fido_lock_path};
 use crate::userns::{load_host_userns_map, spawn_in_userns};
 use anyhow::{Context, Result, bail};
 use sanpedro_proto::boot::{
-    BootConfig, CONTROL_VSOCK_PORT, FIDO_VSOCK_PORT, NetMode, PROXY_VSOCK_PORT,
+    BootConfig, CONTROL_VSOCK_PORT, DisplayMode, FIDO_VSOCK_PORT, NOTIFY_VSOCK_PORT, NetMode,
+    PROXY_VSOCK_PORT,
 };
 
 /// Kernel command line matching `libkrunfw5` defaults for custom ELF kernels.
@@ -571,6 +573,22 @@ pub fn run_vm_in_process(
     };
     bail_if_startup_interrupted(proj)?;
 
+    let notifications_enabled = proj.notifications.enabled && proj.display != DisplayMode::None;
+    let notify_broker = if notifications_enabled {
+        let guard = NotifyBrokerGuard::start(
+            paths.notify_sock.clone(),
+            NotifyBrokerConfig {
+                project_name: proj.name.clone(),
+                title_prefix: proj.window.title_prefix.clone(),
+            },
+        )?;
+        ensure_socket_mode_0600(&paths.notify_sock)?;
+        Some(guard)
+    } else {
+        None
+    };
+    bail_if_startup_interrupted(proj)?;
+
     let mut sidecar = SidecarGuard::empty();
     start_passt_sidecar(&plan.net, paths, &mut sidecar)?;
     bail_if_startup_interrupted(proj)?;
@@ -594,6 +612,7 @@ pub fn run_vm_in_process(
         .context("spawning __vm-krun inside host user namespace")?;
     let status = wait_forwarding_signals(&mut child)?;
 
+    drop(notify_broker);
     drop(proxy_guard);
     drop(fido_broker);
     drop(sidecar);
@@ -663,6 +682,7 @@ pub fn run_krun_in_userns(
             .retain(|ns| !matches!(ns.parse::<std::net::IpAddr>(), Ok(std::net::IpAddr::V6(_))));
     }
     let proxy_enabled = proj.proxy.enabled && proj.proxy.port > 0;
+    let notifications_enabled = proj.notifications.enabled && proj.display != DisplayMode::None;
     let boot_cfg = BootConfig {
         project_name: proj.name.clone(),
         hostname: format!("sanpedro-{}", proj.name),
@@ -676,6 +696,7 @@ pub fn run_krun_in_userns(
         net_config: build_guest_net_config(proj),
         pipewire: proj.pipewire,
         socks5_proxy: proxy_enabled,
+        notifications: notifications_enabled,
         title_prefix: proj.window.title_prefix.clone(),
         nameservers,
         env: proj.env.clone(),
@@ -741,6 +762,10 @@ pub fn run_krun_in_userns(
 
     if fido2_enabled {
         krun.add_vsock_port2(ctx_id, FIDO_VSOCK_PORT, &paths.fido_sock, false)?;
+    }
+
+    if notifications_enabled {
+        krun.add_vsock_port2(ctx_id, NOTIFY_VSOCK_PORT, &paths.notify_sock, false)?;
     }
 
     plan.display.configure_krun(krun, ctx_id)?;
@@ -1134,6 +1159,7 @@ mod tests {
             },
             ssh: crate::config::SshConfig::default(),
             proxy: crate::config::ProxyConfig::default(),
+            notifications: crate::config::NotificationsConfig::default(),
             window: WindowConfig {
                 class: "sanpedro-acme".into(),
                 title_prefix: "[acme] ".into(),
@@ -1159,6 +1185,7 @@ mod tests {
             waypipe_sock: run.join("waypipe.sock"),
             fido_sock: run.join("fido.sock"),
             proxy_sock: run.join("proxy.sock"),
+            notify_sock: run.join("notify.sock"),
             passt_sock: run.join("passt.sock"),
             passt_log: run.join("passt.log"),
             vm_lock: run.join("vm.lock"),

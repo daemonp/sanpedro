@@ -9,6 +9,7 @@ pub mod fido;
 pub mod krun_ffi;
 pub mod lock;
 pub mod net;
+pub mod notify;
 pub mod preflight;
 pub mod proxy;
 pub mod ssh;

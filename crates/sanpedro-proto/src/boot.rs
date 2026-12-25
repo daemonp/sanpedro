@@ -5,6 +5,7 @@ pub const CONTROL_VSOCK_PORT: u32 = 5000;
 pub const WAYPIPE_VSOCK_PORT: u32 = 5001;
 pub const FIDO_VSOCK_PORT: u32 = 5002;
 pub const PROXY_VSOCK_PORT: u32 = 5003;
+pub const NOTIFY_VSOCK_PORT: u32 = 5004;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "kebab-case")]
@@ -99,6 +100,8 @@ pub struct BootConfig {
     pub pipewire: bool,
     #[serde(default)]
     pub socks5_proxy: bool,
+    #[serde(default)]
+    pub notifications: bool,
     pub title_prefix: String,
     pub nameservers: Vec<String>,
     pub env: BTreeMap<String, String>,
@@ -132,6 +135,7 @@ mod tests {
             }),
             pipewire: true,
             socks5_proxy: true,
+            notifications: true,
             title_prefix: "[acme] ".into(),
             nameservers: vec!["1.1.1.1".into(), "9.9.9.9".into()],
             env: BTreeMap::from([("EDITOR".into(), "nvim".into())]),
@@ -164,12 +168,14 @@ mod tests {
         legacy.as_object_mut().unwrap().remove("net_config");
         legacy.as_object_mut().unwrap().remove("pipewire");
         legacy.as_object_mut().unwrap().remove("socks5_proxy");
+        legacy.as_object_mut().unwrap().remove("notifications");
         let legacy_decoded: BootConfig = serde_json::from_value(legacy).unwrap();
         assert!(!legacy_decoded.fido2);
         assert_eq!(legacy_decoded.opencode_port, None);
         assert_eq!(legacy_decoded.net_config, None);
         assert!(!legacy_decoded.pipewire);
         assert!(!legacy_decoded.socks5_proxy);
+        assert!(!legacy_decoded.notifications);
     }
 
     #[test]

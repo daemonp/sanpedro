@@ -33,6 +33,9 @@ sanpedro init acme --workspace ~/src/acme
 
 # Optional: enable opt-in SOCKS5 proxy sharing the jail's network/VPN stack (vsock:5003)
 sanpedro init corp --net passt --proxy
+
+# Optional: disable guest-to-host desktop notifications (enabled by default for GUI jails)
+sanpedro init quiet --no-notifications
 ```
 
 This creates `~/.local/share/sanpedro/projects/<name>/`:
@@ -73,6 +76,9 @@ bind = "127.0.0.1"          # host bind IP (loopback by default)
 port = 1081                 # auto-allocated from global proxy_port_base (1081, >= 1024)
 username = ""               # optional RFC 1929 auth (defaults to "sanpedro" when password is set)
 password = ""               # optional RFC 1929 auth password (enforced on host sidecar only)
+
+[notifications]
+enabled = true              # forwards guest org.freedesktop.Notifications via vsock:5004 when display != "none"
 
 [window]
 class = "sanpedro-acme"        # Wayland app-id / Hyprland window class
@@ -197,5 +203,6 @@ Logs to check when something goes wrong:
 sanpedro acme logs --list                 # list available host & guest logs
 sanpedro acme logs console -f             # follow VM boot / PID 1 console
 sanpedro acme logs display                # sommelier / waypipe display bridge
+sanpedro acme logs notify                 # guest desktop notification forwarder (vsock:5004)
 sanpedro acme logs opencode               # headless opencode serve
 ```

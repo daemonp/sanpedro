@@ -223,6 +223,9 @@ pub enum GlobalCommand {
         /// Enable opt-in host-to-guest SOCKS5 proxy over vsock:5003
         #[arg(long)]
         proxy: bool,
+        /// Disable guest-to-host desktop notification forwarding
+        #[arg(long)]
+        no_notifications: bool,
     },
     /// List configured jails, running state, backends, and OpenCode port
     #[command(alias = "ls")]
@@ -308,7 +311,7 @@ pub enum JailAction {
         #[arg(long)]
         json: bool,
     },
-    /// View or follow host/guest logs (console, supervisor, passt, waypipe, display, dbus, pipewire, opencode, ...)
+    /// View or follow host/guest logs (console, supervisor, passt, waypipe, display, dbus, notify, pipewire, opencode, ...)
     Logs {
         /// Log stream name (default: `console`)
         #[arg(default_value = "console")]
@@ -434,6 +437,7 @@ pub enum Command {
         ssh: bool,
         ssh_keys: Vec<String>,
         proxy: bool,
+        no_notifications: bool,
     },
     List {
         json: bool,
@@ -598,6 +602,7 @@ where
                 ssh,
                 ssh_keys,
                 proxy,
+                no_notifications,
             } => Command::Init {
                 name,
                 workspace,
@@ -609,6 +614,7 @@ where
                 ssh,
                 ssh_keys,
                 proxy,
+                no_notifications,
             },
             GlobalCommand::List { json } => Command::List { json },
             GlobalCommand::Status { json } => Command::Status { name: None, json },
@@ -829,6 +835,7 @@ mod tests {
             &["sanpedro", "kernel", "build"],
             &["sanpedro", "init", "acme"],
             &["sanpedro", "init", "acme", "--proxy"],
+            &["sanpedro", "init", "acme", "--no-notifications"],
             &["sanpedro", "new", "acme", "--workspace", "/tmp/ws"],
             &[
                 "sanpedro",

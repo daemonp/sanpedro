@@ -27,6 +27,7 @@ pub struct ProjectPaths {
     pub waypipe_sock: PathBuf,
     pub fido_sock: PathBuf,
     pub proxy_sock: PathBuf,
+    pub notify_sock: PathBuf,
     pub passt_sock: PathBuf,
     pub passt_log: PathBuf,
     pub vm_lock: PathBuf,
@@ -56,6 +57,7 @@ impl ProjectPaths {
             waypipe_sock: run_dir.join("waypipe.sock"),
             fido_sock: run_dir.join("fido.sock"),
             proxy_sock: run_dir.join("proxy.sock"),
+            notify_sock: run_dir.join("notify.sock"),
             passt_sock: run_dir.join("passt.sock"),
             passt_log: run_dir.join("passt.log"),
             vm_lock: run_dir.join("vm.lock"),
@@ -426,6 +428,7 @@ pub struct InitOptions<'a> {
     pub ssh_enabled: bool,
     pub ssh_authorized_keys: Vec<String>,
     pub proxy_enabled: bool,
+    pub no_notifications: bool,
 }
 
 pub fn init_project(
@@ -569,6 +572,9 @@ fn finish_init_project(
             enabled: opts.proxy_enabled,
             port: proxy_port,
             ..crate::config::ProxyConfig::default()
+        },
+        notifications: crate::config::NotificationsConfig {
+            enabled: !opts.no_notifications,
         },
         window: WindowConfig {
             class: format!("sanpedro-{name}"),

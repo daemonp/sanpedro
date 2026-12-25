@@ -4,6 +4,7 @@ pub mod display;
 pub mod exec;
 pub mod fido;
 pub mod mounts;
+pub mod notify;
 pub mod proxy;
 mod reaper;
 pub mod server;

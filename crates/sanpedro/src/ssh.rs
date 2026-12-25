@@ -343,6 +343,7 @@ mod tests {
                 authorized_keys: keys,
             },
             proxy: crate::config::ProxyConfig::default(),
+            notifications: crate::config::NotificationsConfig::default(),
             window: WindowConfig {
                 class: "sanpedro-acme".into(),
                 title_prefix: "[acme] ".into(),

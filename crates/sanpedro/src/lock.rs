@@ -121,6 +121,7 @@ pub fn cleanup_stale_run_files(run_dir: &Path) {
         "waypipe.sock",
         "fido.sock",
         "proxy.sock",
+        "notify.sock",
         "passt.sock",
         "vm.pid",
     ] {
