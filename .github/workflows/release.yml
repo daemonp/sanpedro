@@ -113,8 +113,9 @@ jobs:
                   PKGBUILD
                 makepkg -df --noconfirm --skipchecksums --nocheck
                 rm -f sanpedro-debug-*.pkg.tar.zst
-                cp sanpedro-*.pkg.tar.zst /out/
               "
+              cp /home/builder/build/sanpedro-*.pkg.tar.zst /out/
+              chmod 0644 /out/sanpedro-*.pkg.tar.zst
             '
           ls -lh pkg/out/
 

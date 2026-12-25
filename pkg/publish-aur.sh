@@ -152,6 +152,7 @@ pkgbase = sanpedro
 	optdepends = openssh: connect to jails via sanpedro <jail> ssh
 	optdepends = git: build custom microVM kernel via sanpedro kernel build
 	options = !lto
+	options = !debug
 	source = sanpedro-${VERSION}.tar.gz::https://github.com/$REPO/archive/$TAG.tar.gz
 	b2sums = $SOURCE_B2
 

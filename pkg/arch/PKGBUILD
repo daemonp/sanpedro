@@ -17,7 +17,7 @@ optdepends=(
     'openssh: connect to jails via sanpedro <jail> ssh'
     'git: build custom microVM kernel via sanpedro kernel build'
 )
-options=('!lto')
+options=('!lto' '!debug')
 source=("$pkgname-$pkgver.tar.gz::$url/archive/v$pkgver.tar.gz")
 b2sums=('SKIP')
 
