@@ -1,0 +1,19 @@
+{
+  "mcp": {
+    "servers": {
+      "browse": {
+        "type": "local",
+        "command": [
+          "/usr/local/bin/browse",
+          "mcp"
+        ],
+        "environment": {
+          "OPENCODE_BROWSER_RUNTIME": "auto-update"
+        }
+      }
+    }
+  },
+  "plugins": [
+    "@anthonyhaussman/opencode-agy-auth"
+  ]
+}

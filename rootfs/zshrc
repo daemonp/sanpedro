@@ -1,0 +1,47 @@
+# Default San Pedro microVM zsh configuration (seeded once to ~/.zshrc).
+export ZSH="${HOME}/.oh-my-zsh"
+if [[ ! -d "$ZSH" && -d /usr/share/oh-my-zsh ]]; then
+  export ZSH="/usr/share/oh-my-zsh"
+fi
+export ZSH_CACHE_DIR="${XDG_CACHE_HOME:-$HOME/.cache}/oh-my-zsh"
+mkdir -p "$ZSH_CACHE_DIR/completions" 2>/dev/null || true
+
+export PATH="$HOME/.local/bin:$HOME/.cargo/bin:$HOME/bin:$PATH"
+export LANG="${LANG:-en_US.UTF-8}"
+export EDITOR="${EDITOR:-vi}"
+export VISUAL="${VISUAL:-$EDITOR}"
+
+plugins=(
+  git
+  fzf
+  zsh-syntax-highlighting
+  zsh-autosuggestions
+)
+
+if [[ -f "$ZSH/oh-my-zsh.sh" ]]; then
+  source "$ZSH/oh-my-zsh.sh"
+fi
+
+if command -v starship >/dev/null 2>&1; then
+  eval "$(starship init zsh)"
+fi
+
+alias pacman='sudo pacman'
+alias grep='rg'
+
+if command -v eza >/dev/null 2>&1; then
+  alias l='eza'
+  alias la='eza -a'
+  alias ll='eza -lah'
+  alias ls='eza --color=auto'
+fi
+
+if command -v bat >/dev/null 2>&1; then
+  cat() {
+    bat --paging=never --plain "$@"
+  }
+  alias more='bat --style=header,grid --paging=always'
+  export MANPAGER="sh -c 'col -bx | bat -l man -p'"
+fi
+
+[[ ! -o interactive && ( -n $CLAUDECODE || -n $CODEX_THREAD_ID ) ]] && setopt sh_word_split no_nomatch no_equals

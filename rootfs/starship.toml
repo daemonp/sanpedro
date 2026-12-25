@@ -1,0 +1,5 @@
+# Default San Pedro microVM starship configuration (seeded once to ~/.config/starship.toml).
+[hostname]
+ssh_only = false
+format = "[$ssh_symbol$hostname]($style) in "
+style = "bold yellow"

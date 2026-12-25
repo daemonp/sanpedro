@@ -1,0 +1,62 @@
+# syntax=docker/dockerfile:1
+
+FROM docker.io/library/archlinux:latest AS kernel-builder
+
+ARG LIBKRUNFW_TAG=v5.6.4
+ARG KERNEL_VERSION=6.12.115
+
+RUN pacman -Syu --noconfirm --needed \
+    base-devel bc cpio flex bison elfutils openssl perl python \
+    curl tar gzip xz zstd kmod
+
+WORKDIR /src
+
+COPY linux.tar.gz /src/linux.tar.gz
+COPY base.config /src/base.config
+
+RUN tar -xf /src/linux.tar.gz && \
+    rm /src/linux.tar.gz && \
+    mv "linux-${LIBKRUNFW_TAG#v}-${KERNEL_VERSION}" /src/linux && \
+    cd /src/linux && \
+    cp /src/base.config .config && \
+    ./scripts/config --enable CONFIG_HID && \
+    ./scripts/config --enable CONFIG_HID_GENERIC && \
+    ./scripts/config --enable CONFIG_HIDRAW && \
+    ./scripts/config --enable CONFIG_UHID && \
+    ./scripts/config --enable CONFIG_WIREGUARD && \
+    ./scripts/config --enable CONFIG_IP_ADVANCED_ROUTER && \
+    ./scripts/config --enable CONFIG_IP_MULTIPLE_TABLES && \
+    ./scripts/config --enable CONFIG_IPV6_MULTIPLE_TABLES && \
+    ./scripts/config --enable CONFIG_NF_CONNTRACK_MARK && \
+    ./scripts/config --enable CONFIG_NF_TABLES && \
+    ./scripts/config --enable CONFIG_NF_TABLES_INET && \
+    ./scripts/config --enable CONFIG_NFT_CT && \
+    ./scripts/config --enable CONFIG_NFT_FIB && \
+    ./scripts/config --enable CONFIG_NFT_FIB_INET && \
+    make olddefconfig && \
+    grep -q '^CONFIG_HID=y$' .config && \
+    grep -q '^CONFIG_HID_GENERIC=y$' .config && \
+    grep -q '^CONFIG_HIDRAW=y$' .config && \
+    grep -q '^CONFIG_UHID=y$' .config && \
+    grep -q '^CONFIG_TUN=y$' .config && \
+    grep -q '^CONFIG_WIREGUARD=y$' .config && \
+    grep -q '^CONFIG_IP_ADVANCED_ROUTER=y$' .config && \
+    grep -q '^CONFIG_IP_MULTIPLE_TABLES=y$' .config && \
+    grep -q '^CONFIG_IPV6_MULTIPLE_TABLES=y$' .config && \
+    grep -q '^CONFIG_NF_CONNTRACK_MARK=y$' .config && \
+    grep -q '^CONFIG_NF_TABLES=y$' .config && \
+    grep -q '^CONFIG_NF_TABLES_INET=y$' .config && \
+    grep -q '^CONFIG_NFT_CT=y$' .config && \
+    grep -q '^CONFIG_NFT_FIB=y$' .config && \
+    grep -q '^CONFIG_NFT_FIB_INET=y$' .config && \
+    make -j"$(nproc)" \
+        KBUILD_BUILD_USER=root \
+        KBUILD_BUILD_HOST=sanpedro \
+        vmlinux && \
+    mkdir -p /out && \
+    cp vmlinux /out/vmlinux && \
+    cp .config /out/kernel.config
+
+FROM scratch
+COPY --from=kernel-builder /out/vmlinux /vmlinux
+COPY --from=kernel-builder /out/kernel.config /kernel.config

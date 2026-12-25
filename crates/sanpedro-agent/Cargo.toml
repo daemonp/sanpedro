@@ -1,0 +1,18 @@
+[package]
+name = "sanpedro-agent"
+description = "Guest PID 1 init and vsock RPC daemon for San Pedro microVMs"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+homepage.workspace = true
+readme.workspace = true
+
+[dependencies]
+sanpedro-proto = { path = "../sanpedro-proto" }
+libc.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+
+[dev-dependencies]
+tempfile.workspace = true

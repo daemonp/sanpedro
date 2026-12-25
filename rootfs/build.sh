@@ -1,0 +1,194 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+REPO_ROOT="$(cd "${SCRIPT_DIR}/.." && pwd)"
+DATA_DIR="${SANPEDRO_DATA_DIR:-${HOME}/.local/share/sanpedro}"
+BASE_DIR="${DATA_DIR}/rootfs/base"
+STAGING_DIR="${DATA_DIR}/rootfs/.base-staging.$$"
+IMAGE_TAG="localhost/sanpedro-base:latest"
+HOST_UID="${SANPEDRO_UID:-$(id -u)}"
+HOST_GID="${SANPEDRO_GID:-$(id -g)}"
+COMPRESS_LEVEL="${SANPEDRO_BTRFS_COMPRESS_LEVEL:-15}"
+
+if ! [[ "${COMPRESS_LEVEL}" =~ ^[0-9]+$ ]] || (( COMPRESS_LEVEL < 0 || COMPRESS_LEVEL > 15 )); then
+    echo "error: SANPEDRO_BTRFS_COMPRESS_LEVEL must be an integer in 0..15 (got '${COMPRESS_LEVEL}')" >&2
+    exit 1
+fi
+
+echo "[sanpedro-build] Building static musl sanpedro-agent..."
+cargo build --manifest-path "${REPO_ROOT}/Cargo.toml" \
+    --release --target x86_64-unknown-linux-musl -p sanpedro-agent
+
+AGENT_BIN="${REPO_ROOT}/target/x86_64-unknown-linux-musl/release/sanpedro-agent"
+if [[ ! -x "${AGENT_BIN}" ]]; then
+    echo "error: expected static agent at ${AGENT_BIN}" >&2
+    exit 1
+fi
+
+CTX_DIR="$(mktemp -d)"
+CID=""
+OLD_DIR=""
+BASE_SWAPPED=0
+SANPEDRO_BIN="${REPO_ROOT}/target/release/sanpedro"
+
+# Remove a rootfs tree/subvolume, preferring the custom user namespace when the
+# sanpedro helper is available so 100000-owned files can be deleted. Falls back to
+# direct deletion (e.g. in cleanup before SANPEDRO_BIN has been built).
+remove_rootfs_path() {
+    local target="$1"
+    [[ -n "${target}" && ( -e "${target}" || -L "${target}" ) ]] || return 0
+    if [[ -x "${SANPEDRO_BIN}" ]] && \
+        "${SANPEDRO_BIN}" __userns-exec -- bash -c '
+            for p in "$@"; do
+                [[ -n "$p" ]] || continue
+                if [[ -e "$p" || -L "$p" ]]; then
+                    btrfs subvolume delete "$p" >/dev/null 2>&1 || rm -rf "$p"
+                fi
+                [[ ! -e "$p" && ! -L "$p" ]] || {
+                    echo "error: failed to remove $p" >&2
+                    exit 1
+                }
+            done
+        ' bash "${target}" >/dev/null 2>&1; then
+        return 0
+    fi
+    btrfs subvolume delete "${target}" >/dev/null 2>&1 || rm -rf "${target}" || true
+}
+
+cleanup() {
+    if [[ -n "${CID}" ]]; then
+        podman rm -f "${CID}" >/dev/null 2>&1 || true
+    fi
+    rm -rf "${CTX_DIR}"
+    remove_rootfs_path "${STAGING_DIR}"
+    # Previous base is only disposable after the new one is in place.
+    if [[ "${BASE_SWAPPED}" -eq 1 && -n "${OLD_DIR}" && -e "${OLD_DIR}" && "${OLD_DIR}" != "${BASE_DIR}" ]]; then
+        remove_rootfs_path "${OLD_DIR}"
+    fi
+}
+trap cleanup EXIT
+
+cp "${SCRIPT_DIR}/Containerfile" "${CTX_DIR}/Containerfile"
+cp "${SCRIPT_DIR}/opencode-default.json" "${CTX_DIR}/opencode-default.json"
+cp "${SCRIPT_DIR}/zshrc" "${CTX_DIR}/zshrc"
+cp "${SCRIPT_DIR}/starship.toml" "${CTX_DIR}/starship.toml"
+cp "${SCRIPT_DIR}/chromium-flags.conf" "${CTX_DIR}/chromium-flags.conf"
+cp "${SCRIPT_DIR}/pipewire-virtio-snd.conf" "${CTX_DIR}/pipewire-virtio-snd.conf"
+cp "${AGENT_BIN}" "${CTX_DIR}/sanpedro-agent"
+mkdir -p "${CTX_DIR}/omarchy-keyring"
+for f in omarchy.gpg omarchy-trusted omarchy-revoked; do
+    if [[ ! -f "/usr/share/pacman/keyrings/${f}" ]]; then
+        echo "error: missing /usr/share/pacman/keyrings/${f} on host" >&2
+        exit 1
+    fi
+    cp "/usr/share/pacman/keyrings/${f}" "${CTX_DIR}/omarchy-keyring/${f}"
+done
+
+echo "[sanpedro-build] Building Arch guest rootfs image (${IMAGE_TAG}, uid=${HOST_UID}, gid=${HOST_GID})..."
+podman build \
+    --build-arg "SANPEDRO_UID=${HOST_UID}" \
+    --build-arg "SANPEDRO_GID=${HOST_GID}" \
+    -t "${IMAGE_TAG}" \
+    -f "${CTX_DIR}/Containerfile" \
+    "${CTX_DIR}"
+
+mkdir -p "${DATA_DIR}/rootfs"
+IS_BTRFS=0
+if btrfs subvolume create "${STAGING_DIR}" >/dev/null 2>&1; then
+    IS_BTRFS=1
+    echo "[sanpedro-build] Created btrfs subvolume ${STAGING_DIR}"
+else
+    mkdir -p "${STAGING_DIR}"
+    echo "[sanpedro-build] Using standard directory ${STAGING_DIR} (non-btrfs fallback)"
+fi
+
+CID="$(podman create "${IMAGE_TAG}" /init.sanpedro)"
+echo "[sanpedro-build] Building sanpedro binary at ${SANPEDRO_BIN}..."
+cargo build --manifest-path "${REPO_ROOT}/Cargo.toml" --release -p sanpedro
+if [[ ! -x "${SANPEDRO_BIN}" ]]; then
+    echo "error: expected sanpedro binary at ${SANPEDRO_BIN}" >&2
+    exit 1
+fi
+
+echo "[sanpedro-build] Exporting rootfs into ${STAGING_DIR}..."
+# Extract inside San Pedro's custom userns (0 -> subuid 100000, HOST_UID -> HOST_UID)
+# so /usr/bin/sudo, /etc/sudo.conf, and /etc/sudoers.d/sanpedro are owned by uid 0
+# while /home/sanpedro and /workspace stay owned by HOST_UID:HOST_GID.
+# Omit --no-same-owner so tar preserves uid 0 and uid 1000 from the image.
+podman export "${CID}" \
+    | "${SANPEDRO_BIN}" __userns-exec -- tar -xpf - -C "${STAGING_DIR}" --exclude='dev/*'
+
+# Verify critical guest binaries, then defrag inside the same userns: Arch Linux
+# ships /etc/sudoers.d as mode 0750 owned by 0:0 (100000:100000 after userns
+# extraction), so host HOST_UID would get EACCES traversing it unprivileged.
+"${SANPEDRO_BIN}" __userns-exec -- bash -c '
+    set -euo pipefail
+    staging="$1"
+    compress_level="$2"
+    is_btrfs="$3"
+
+    # Verify critical guest binaries exist before swapping into place.
+    for rel in init.sanpedro usr/local/bin/sommelier usr/local/bin/browse usr/bin/waypipe usr/bin/chromium usr/bin/ghostty \
+               usr/bin/opencode usr/bin/opencode-desktop usr/bin/claude usr/bin/agy usr/bin/gh usr/bin/fido2-token \
+               usr/bin/top usr/bin/htop usr/bin/btop usr/bin/less usr/bin/tree usr/bin/lsof usr/bin/wl-copy \
+               usr/bin/vi usr/bin/vim etc/sudoers.d/sanpedro etc/pipewire/pipewire.conf.d/10-virtio-snd.conf \
+               usr/bin/wg usr/bin/wg-quick usr/bin/resolvconf usr/bin/nft usr/bin/wireplumber \
+               usr/bin/eza usr/local/bin/exa usr/bin/starship usr/bin/bat usr/bin/batdoc usr/bin/fzf \
+               usr/share/oh-my-zsh/oh-my-zsh.sh usr/share/sanpedro/zshrc usr/share/sanpedro/starship.toml \
+               usr/share/sanpedro/chromium-flags.conf usr/share/sanpedro/opencode.json \
+               usr/bin/python usr/bin/uv usr/bin/rustc usr/bin/cargo usr/bin/rust-analyzer \
+               usr/bin/llvm-config usr/bin/clang usr/bin/lld; do
+        if [[ ! -e "${staging}/${rel}" ]]; then
+            echo "error: expected guest binary /${rel} missing from exported rootfs" >&2
+            exit 1
+        fi
+    done
+
+    # /usr/bin/sudo must be setuid root inside the guest.
+    if [[ ! -u "${staging}/usr/bin/sudo" ]]; then
+        echo "error: expected /usr/bin/sudo to be setuid" >&2
+        exit 1
+    fi
+    sudo_owner="$(stat -c '%u:%g' "${staging}/usr/bin/sudo")"
+    if [[ "${sudo_owner}" != "0:0" ]]; then
+        echo "error: expected /usr/bin/sudo owned by 0:0, got ${sudo_owner}" >&2
+        exit 1
+    fi
+
+    if [[ "${is_btrfs}" == "1" && "${compress_level}" -gt 0 ]]; then
+        echo "[sanpedro-build] Recompressing staged rootfs with btrfs zstd:${compress_level}..."
+        # Skip read-only files (e.g. /etc/sudoers) so defragment runs without
+        # altering file modes or setuid bits. Must run before snapshotting
+        # so project snapshots share the recompressed extents.
+        (find "${staging}" -xdev -type f -perm -u+rw -size +4k -print0 2>/dev/null || true) \
+            | xargs -0 -r btrfs filesystem defragment -czstd -L "${compress_level}" >/dev/null \
+            || echo "[sanpedro-build] Warning: btrfs defragment reported skipped files"
+    fi
+' bash "${STAGING_DIR}" "${COMPRESS_LEVEL}" "${IS_BTRFS}"
+
+OLD_DIR="${DATA_DIR}/rootfs/.base-old.$$"
+if [[ -e "${BASE_DIR}" ]]; then
+    mv "${BASE_DIR}" "${OLD_DIR}"
+fi
+if ! mv "${STAGING_DIR}" "${BASE_DIR}"; then
+    echo "error: failed to move staged rootfs into ${BASE_DIR}" >&2
+    if [[ -e "${OLD_DIR}" && ! -e "${BASE_DIR}" ]]; then
+        mv "${OLD_DIR}" "${BASE_DIR}" || \
+            echo "error: failed to restore previous base from ${OLD_DIR}" >&2
+    fi
+    exit 1
+fi
+BASE_SWAPPED=1
+# New base is in place. Drop the previous one; a cleanup failure must not
+# fail the build or remove ${BASE_DIR}. The exit trap retries if this is left over.
+if [[ -e "${OLD_DIR}" && "${OLD_DIR}" != "${BASE_DIR}" ]]; then
+    remove_rootfs_path "${OLD_DIR}"
+fi
+
+if [[ "${SANPEDRO_SKIP_PRUNE:-0}" != "1" ]]; then
+    echo "[sanpedro-build] Pruning dangling Podman images..."
+    podman image prune -f >/dev/null || echo "[sanpedro-build] Warning: podman image prune failed"
+fi
+
+echo "[sanpedro-build] Base rootfs ready at ${BASE_DIR}"

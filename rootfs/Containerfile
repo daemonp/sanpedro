@@ -1,0 +1,89 @@
+# syntax=docker/dockerfile:1
+
+FROM docker.io/library/archlinux:latest AS sommelier-builder
+
+RUN pacman -Syu --noconfirm --needed \
+    base-devel git meson ninja pkgconf clang cmake python-jinja \
+    wayland wayland-protocols libdrm mesa pixman \
+    libx11 libxpm libxcb xcb-util-wm libxkbcommon
+
+RUN git clone --depth 1 --filter=blob:none --sparse \
+    https://chromium.googlesource.com/chromiumos/platform2 /src/platform2 && \
+    cd /src/platform2 && \
+    git sparse-checkout set vm_tools/sommelier && \
+    cd vm_tools/sommelier && \
+    meson setup build -Dwith_tests=false --prefix=/usr/local \
+        -Dxwayland_path=/usr/bin/Xwayland -Dxwayland_gl_driver_path=/usr/lib/dri && \
+    meson compile -C build && \
+    DESTDIR=/out meson install -C build
+
+FROM docker.io/library/archlinux:latest
+
+ARG SANPEDRO_UID=1000
+ARG SANPEDRO_GID=1000
+
+# Configure Omarchy pacman repository for opencode, claude-code, and antigravity-cli.
+COPY omarchy-keyring/ /usr/share/pacman/keyrings/
+RUN printf '\n[omarchy]\nServer = https://pkgs.omarchy.org/stable/$arch\n' >> /etc/pacman.conf && \
+    pacman-key --init && \
+    pacman-key --populate archlinux omarchy
+
+RUN pacman -Syu --noconfirm --needed \
+    # GUI, Wayland, GPU, audio, fonts
+    chromium ghostty waypipe mesa vulkan-radeon pipewire pipewire-pulse pipewire-alsa wireplumber \
+    dbus noto-fonts noto-fonts-emoji xdg-utils wl-clipboard ca-certificates \
+    wayland libdrm pixman libxkbcommon libxcb xcb-util-wm xorg-xwayland \
+    # AI & GitHub tooling (from [omarchy] and [extra])
+    opencode opencode-desktop claude-code antigravity-cli github-cli \
+    # Python toolchain
+    python python-pip uv \
+    # Rust toolchain (Arch `rust` bundles rustc, cargo, rustfmt, clippy)
+    rust rust-analyzer \
+    # LLVM & native build toolchain
+    llvm clang lld gcc pkgconf make cmake \
+    # Core CLI & runtime utilities
+    git tmux ripgrep fd fzf jq curl openssh libfido2 bash zsh \
+    zsh-autosuggestions zsh-syntax-highlighting zsh-completions \
+    eza starship bat \
+    iproute2 shadow sudo which procps-ng \
+    wireguard-tools openresolv nftables \
+    htop btop less tree lsof strace unzip zip vi vim && \
+    # `pacman -Scc --noconfirm` answers N to the default [y/N] prompt and leaves
+    # ~1.2 GiB of .pkg.tar.zst files behind; clear the cache explicitly.
+    find /var/cache/pacman/pkg -mindepth 1 -delete
+
+# Install batdoc (from GitHub release matching AUR batdoc-bin) with SHA256 verification.
+RUN curl -fsSL -o /tmp/batdoc.pkg.tar.zst \
+        https://github.com/daemonp/batdoc/releases/download/v1.8.1/batdoc-1.8.1-1-x86_64.pkg.tar.zst && \
+    echo "f3484236522d3bbffec2cdd95d9af39acb663201491eca3ffe6559f89379130a  /tmp/batdoc.pkg.tar.zst" | sha256sum -c - && \
+    pacman -U --noconfirm /tmp/batdoc.pkg.tar.zst && \
+    rm -f /tmp/batdoc.pkg.tar.zst && \
+    ln -sf /usr/bin/eza /usr/local/bin/exa
+
+# Install Oh My Zsh cleanly into /usr/share/oh-my-zsh (shared across per-client home mounts).
+RUN git clone --depth 1 https://github.com/ohmyzsh/ohmyzsh.git /usr/share/oh-my-zsh && \
+    rm -rf /usr/share/oh-my-zsh/.git && \
+    mkdir -p /usr/share/oh-my-zsh/custom/plugins && \
+    ln -sfn /usr/share/zsh/plugins/zsh-autosuggestions /usr/share/oh-my-zsh/custom/plugins/zsh-autosuggestions && \
+    ln -sfn /usr/share/zsh/plugins/zsh-syntax-highlighting /usr/share/oh-my-zsh/custom/plugins/zsh-syntax-highlighting
+
+COPY --from=sommelier-builder /out/usr/local/bin/sommelier /usr/local/bin/sommelier
+COPY sanpedro-agent /init.sanpedro
+COPY opencode-default.json /usr/share/sanpedro/opencode.json
+COPY zshrc /usr/share/sanpedro/zshrc
+COPY starship.toml /usr/share/sanpedro/starship.toml
+COPY chromium-flags.conf /usr/share/sanpedro/chromium-flags.conf
+COPY pipewire-virtio-snd.conf /etc/pipewire/pipewire.conf.d/10-virtio-snd.conf
+RUN curl -fsSL https://opencode.ai/browse/install | XDG_BIN_HOME=/usr/local/bin bash -s -- --no-setup && \
+    chmod 0755 /init.sanpedro /usr/local/bin/sommelier /usr/local/bin/browse && \
+    chmod 0644 /usr/share/sanpedro/opencode.json /usr/share/sanpedro/zshrc /usr/share/sanpedro/starship.toml /usr/share/sanpedro/chromium-flags.conf /etc/pipewire/pipewire.conf.d/10-virtio-snd.conf
+
+# Ensure host-matched UID/GID user `sanpedro` with GPU/audio group memberships.
+RUN groupadd -g "${SANPEDRO_GID}" -o sanpedro && \
+    useradd -m -u "${SANPEDRO_UID}" -g "${SANPEDRO_GID}" -o -s /bin/zsh -G video,render,audio,wheel sanpedro && \
+    mkdir -p /home/sanpedro /workspace /mnt/sanpedro-shared /mnt/sanpedro-mounts && \
+    chown -R "${SANPEDRO_UID}:${SANPEDRO_GID}" /home/sanpedro /workspace && \
+    printf '%%wheel ALL=(ALL:ALL) NOPASSWD: ALL\n' > /etc/sudoers.d/sanpedro && \
+    chmod 0440 /etc/sudoers.d/sanpedro && \
+    chown 0:0 /etc/sudoers.d/sanpedro && \
+    visudo -cf /etc/sudoers.d/sanpedro
