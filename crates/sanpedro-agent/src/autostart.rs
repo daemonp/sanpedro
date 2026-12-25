@@ -88,9 +88,11 @@ pub fn parse_desktop_entry(id: &str, contents: &str) -> Result<Option<AutostartE
 pub fn parse_exec_line(raw: &str) -> Result<Vec<String>, String> {
     let mut args = Vec::new();
     let mut cur = String::new();
-    let mut in_token = false;
-    let mut in_quote = false;
     let mut chars = raw.chars().peekable();
+
+    let mut in_quote = false;
+    let mut in_token = false;
+    let mut stripped_field_code = false;
 
     while let Some(c) = chars.next() {
         if in_quote {
@@ -100,24 +102,35 @@ pub fn parse_exec_line(raw: &str) -> Result<Vec<String>, String> {
                     let Some(esc) = chars.next() else {
                         return Err("trailing backslash in Exec=".into());
                     };
+                    in_token = true;
                     cur.push(esc);
                 }
                 '%' => {
                     // Other field codes inside quotes are stripped.
-                    if let Some(code) = chars.next()
-                        && code == '%'
-                    {
-                        cur.push('%');
+                    if let Some(code) = chars.next() {
+                        if code == '%' {
+                            in_token = true;
+                            cur.push('%');
+                        } else {
+                            stripped_field_code = true;
+                        }
                     }
                 }
-                _ => cur.push(c),
+                _ => {
+                    in_token = true;
+                    cur.push(c);
+                }
             }
             continue;
         }
         match c {
             '"' => {
                 in_quote = true;
-                in_token = true;
+                stripped_field_code = false;
+                if cur.is_empty() {
+                    // Track explicit empty "" vs a quoted field code like "%U".
+                    in_token = true;
+                }
             }
             '\\' => {
                 let Some(esc) = chars.next() else {
@@ -136,10 +149,13 @@ pub fn parse_exec_line(raw: &str) -> Result<Vec<String>, String> {
                 }
             }
             c if c.is_ascii_whitespace() => {
-                if in_token {
+                if in_token && (!cur.is_empty() || !stripped_field_code) {
                     args.push(std::mem::take(&mut cur));
-                    in_token = false;
+                } else {
+                    cur.clear();
                 }
+                in_token = false;
+                stripped_field_code = false;
             }
             _ => {
                 in_token = true;
@@ -150,7 +166,7 @@ pub fn parse_exec_line(raw: &str) -> Result<Vec<String>, String> {
     if in_quote {
         return Err("unterminated quote in Exec=".into());
     }
-    if in_token {
+    if in_token && (!cur.is_empty() || !stripped_field_code) {
         args.push(cur);
     }
     Ok(args)
@@ -161,8 +177,9 @@ fn is_executable_available(bin: &str) -> bool {
     if p.is_absolute() {
         return fs::metadata(p).is_ok_and(|m| m.is_file() && (m.permissions().mode() & 0o111 != 0));
     }
-    let path_var =
-        std::env::var_os("PATH").unwrap_or_else(|| "/usr/local/bin:/usr/bin:/bin".into());
+    let path_var = std::env::var_os("PATH").unwrap_or_else(|| {
+        "/home/sanpedro/.local/bin:/home/sanpedro/.cargo/bin:/usr/local/bin:/usr/bin:/bin".into()
+    });
     for dir in std::env::split_paths(&path_var) {
         let candidate = dir.join(bin);
         if fs::metadata(&candidate)
@@ -172,6 +189,35 @@ fn is_executable_available(bin: &str) -> bool {
         }
     }
     false
+}
+
+const MAX_DESKTOP_FILE_BYTES: u64 = 64 * 1024;
+
+fn read_desktop_file_bounded(path: &Path) -> std::io::Result<String> {
+    use std::io::Read;
+    use std::os::unix::fs::OpenOptionsExt;
+
+    let file = fs::OpenOptions::new()
+        .read(true)
+        .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK | libc::O_CLOEXEC)
+        .open(path)?;
+    let meta = file.metadata()?;
+    if !meta.is_file() {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidData,
+            "not a regular file",
+        ));
+    }
+    let mut buf = Vec::new();
+    file.take(MAX_DESKTOP_FILE_BYTES + 1).read_to_end(&mut buf)?;
+    if buf.len() as u64 > MAX_DESKTOP_FILE_BYTES {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidData,
+            format!("exceeds {MAX_DESKTOP_FILE_BYTES} bytes"),
+        ));
+    }
+    String::from_utf8(buf)
+        .map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidData, e))
 }
 
 /// Load enabled `.desktop` entries across XDG autostart dirs, where later
@@ -188,7 +234,10 @@ pub fn collect_autostart_entries(dirs: &[&Path]) -> Vec<AutostartEntry> {
             let Some(name) = path.file_name().and_then(|n| n.to_str()) else {
                 continue;
             };
-            if !name.ends_with(".desktop") || !path.is_file() {
+            if !name.ends_with(".desktop") {
+                continue;
+            }
+            if !fs::symlink_metadata(&path).is_ok_and(|m| m.file_type().is_file()) {
                 continue;
             }
             by_name.insert(name.to_string(), path);
@@ -198,7 +247,7 @@ pub fn collect_autostart_entries(dirs: &[&Path]) -> Vec<AutostartEntry> {
     let mut out = Vec::new();
     for (filename, path) in by_name {
         let id = filename.trim_end_matches(".desktop");
-        let contents = match fs::read_to_string(&path) {
+        let contents = match read_desktop_file_bounded(&path) {
             Ok(s) => s,
             Err(err) => {
                 eprintln!(

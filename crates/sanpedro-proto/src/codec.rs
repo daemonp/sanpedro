@@ -71,6 +71,8 @@ pub fn read_frame<R: BufRead, T: DeserializeOwned>(mut reader: R) -> Result<Opti
     // `\r\n` needs one extra byte, so the read bound is payload + 2. `take`
     // stops a peer that never sends a newline from forcing an unbounded read.
     let limit = MAX_FRAME_BYTES + 2;
+    const MAX_EMPTY_LINES: usize = 64;
+    let mut empty_lines = 0usize;
     let mut buf = Vec::new();
     loop {
         buf.clear();
@@ -96,6 +98,13 @@ pub fn read_frame<R: BufRead, T: DeserializeOwned>(mut reader: R) -> Result<Opti
             return Err(CodecError::FrameTooLarge(buf.len()));
         }
         if buf.is_empty() {
+            empty_lines += 1;
+            if empty_lines > MAX_EMPTY_LINES {
+                return Err(CodecError::Io(io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    "too many consecutive empty lines in frame stream",
+                )));
+            }
             continue;
         }
         return Ok(Some(serde_json::from_slice(&buf)?));
