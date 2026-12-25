@@ -1,12 +1,14 @@
 use anyhow::{Context, Result, anyhow};
 use sanpedro_proto::fido::{
-    CTAP2_CMD_GET_ASSERTION, CTAP2_CMD_MAKE_CREDENTIAL, CTAP2_ERR_OPERATION_DENIED,
-    CTAPHID_BROADCAST_CID, CTAPHID_CMD_CANCEL, CTAPHID_CMD_CBOR, CTAPHID_CMD_ERROR,
-    CTAPHID_CMD_INIT, CTAPHID_CMD_KEEPALIVE, CTAPHID_ERR_CHANNEL_BUSY, CTAPHID_ERR_INVALID_CHANNEL,
-    CTAPHID_ERR_INVALID_LEN, CTAPHID_ERR_INVALID_PAR, CTAPHID_ERR_MSG_TIMEOUT, CTAPHID_ERR_OTHER,
-    CTAPHID_REPORT_LEN, CTAPHID_TYPE_INIT, CtapHidAssembler, CtapHidMessage, HidPacket,
-    error_packet, fragment_ctaphid, hid_descriptor_is_fido, init_packet_cmd, is_init_packet,
-    packet_cid, set_packet_cid, write_hid_packet,
+    CTAP2_CMD_CLIENT_PIN, CTAP2_CMD_GET_ASSERTION, CTAP2_CMD_GET_INFO, CTAP2_CMD_GET_NEXT_ASSERTION,
+    CTAP2_CMD_MAKE_CREDENTIAL, CTAP2_CMD_SELECTION, CTAP2_ERR_INVALID_COMMAND,
+    CTAP2_ERR_OPERATION_DENIED, CTAPHID_BROADCAST_CID, CTAPHID_CMD_CANCEL, CTAPHID_CMD_CBOR,
+    CTAPHID_CMD_ERROR, CTAPHID_CMD_INIT, CTAPHID_CMD_KEEPALIVE, CTAPHID_CMD_PING,
+    CTAPHID_CMD_WINK, CTAPHID_ERR_CHANNEL_BUSY, CTAPHID_ERR_INVALID_CHANNEL,
+    CTAPHID_ERR_INVALID_CMD, CTAPHID_ERR_INVALID_LEN, CTAPHID_ERR_INVALID_PAR,
+    CTAPHID_ERR_MSG_TIMEOUT, CTAPHID_ERR_OTHER, CTAPHID_REPORT_LEN, CtapHidAssembler,
+    CtapHidMessage, HidPacket, error_packet, fragment_ctaphid, hid_descriptor_is_fido,
+    init_packet_cmd, is_init_packet, packet_cid, set_packet_cid, write_hid_packet,
 };
 use std::collections::HashSet;
 use std::fs::{self, File, OpenOptions};
@@ -16,30 +18,46 @@ use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
 use std::os::unix::net::{UnixListener, UnixStream};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
-use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
 const MAX_CBOR_DEPTH: usize = 16;
 const TRANSACTION_TIMEOUT: Duration = Duration::from_secs(120);
 const INIT_TIMEOUT: Duration = Duration::from_secs(3);
+const MAX_FIDO_CONNECTIONS: usize = 16;
+const MAX_CIDS_PER_CONNECTION: usize = 64;
+const NOTIFY_MIN_INTERVAL: Duration = Duration::from_millis(1500);
+
+// CTAP2 authenticatorClientPIN subCommands that are read-only or token-issuing
+// (never mutating the physical authenticator's PIN).
+const CLIENT_PIN_SUBCMD_GET_RETRIES: u64 = 0x01;
+const CLIENT_PIN_SUBCMD_GET_KEY_AGREEMENT: u64 = 0x02;
+const CLIENT_PIN_SUBCMD_GET_PIN_TOKEN: u64 = 0x05;
+const CLIENT_PIN_SUBCMD_GET_PIN_UV_TOKEN_USING_UV_WITH_PERMISSIONS: u64 = 0x06;
+const CLIENT_PIN_SUBCMD_GET_UV_RETRIES: u64 = 0x07;
+const CLIENT_PIN_SUBCMD_GET_PIN_UV_TOKEN_USING_PIN_WITH_PERMISSIONS: u64 = 0x09;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct CtapRequestInfo {
     pub cmd: u8,
     pub rp_id: Option<String>,
     pub user_presence: Option<bool>,
+    pub client_pin_subcmd: Option<u64>,
 }
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 enum CborValue {
     Uint(u64),
+    NegInt(u64),
+    Bytes(Vec<u8>),
     Text(String),
+    Array(Vec<CborValue>),
     Map(Vec<(CborValue, CborValue)>),
     Bool(bool),
     Null,
-    Other,
+    Other(u8, Vec<u8>),
 }
 
 struct CborDecoder<'a> {
@@ -96,14 +114,11 @@ impl<'a> CborDecoder<'a> {
         let additional = head & 0x1f;
         match major {
             0 => Some(CborValue::Uint(self.read_arg(additional)?)),
-            1 => {
-                let _ = self.read_arg(additional)?;
-                Some(CborValue::Other)
-            }
+            1 => Some(CborValue::NegInt(self.read_arg(additional)?)),
             2 => {
                 let len = usize::try_from(self.read_arg(additional)?).ok()?;
-                let _ = self.read_bytes(len)?;
-                Some(CborValue::Other)
+                let bytes = self.read_bytes(len)?;
+                Some(CborValue::Bytes(bytes.to_vec()))
             }
             3 => {
                 let len = usize::try_from(self.read_arg(additional)?).ok()?;
@@ -115,19 +130,25 @@ impl<'a> CborDecoder<'a> {
                 if len > self.data.len().saturating_sub(self.pos) {
                     return None;
                 }
+                let mut items = Vec::with_capacity(len);
                 for _ in 0..len {
-                    let _ = self.decode(depth + 1)?;
+                    items.push(self.decode(depth + 1)?);
                 }
-                Some(CborValue::Other)
+                Some(CborValue::Array(items))
             }
             5 => {
                 let len = usize::try_from(self.read_arg(additional)?).ok()?;
                 if len > self.data.len().saturating_sub(self.pos) / 2 {
                     return None;
                 }
-                let mut entries = Vec::with_capacity(len);
+                let mut entries: Vec<(CborValue, CborValue)> = Vec::with_capacity(len);
                 for _ in 0..len {
                     let k = self.decode(depth + 1)?;
+                    if entries.iter().any(|(existing_k, _)| *existing_k == k) {
+                        // Reject duplicate CBOR map keys so last-key-wins
+                        // authenticators cannot disagree with policy checks.
+                        return None;
+                    }
                     let v = self.decode(depth + 1)?;
                     entries.push((k, v));
                 }
@@ -142,22 +163,10 @@ impl<'a> CborDecoder<'a> {
                 20 => Some(CborValue::Bool(false)),
                 21 => Some(CborValue::Bool(true)),
                 22 | 23 => Some(CborValue::Null),
-                24 => {
-                    let _ = self.read_u8()?;
-                    Some(CborValue::Other)
-                }
-                25 => {
-                    let _ = self.read_bytes(2)?;
-                    Some(CborValue::Other)
-                }
-                26 => {
-                    let _ = self.read_bytes(4)?;
-                    Some(CborValue::Other)
-                }
-                27 => {
-                    let _ = self.read_bytes(8)?;
-                    Some(CborValue::Other)
-                }
+                24 => Some(CborValue::Other(additional, vec![self.read_u8()?])),
+                25 => Some(CborValue::Other(additional, self.read_bytes(2)?.to_vec())),
+                26 => Some(CborValue::Other(additional, self.read_bytes(4)?.to_vec())),
+                27 => Some(CborValue::Other(additional, self.read_bytes(8)?.to_vec())),
                 _ => None,
             },
             _ => None,
@@ -186,34 +195,40 @@ fn map_get_bool(entries: &[(CborValue, CborValue)], key: &str) -> Option<bool> {
     })
 }
 
-/// Extract the CTAP2 command byte, RP ID, and `options.up` flag from a
-/// `CTAPHID_CBOR` payload (`[cmd, cbor_params...]`).
+/// Extract the CTAP2 command byte, RP ID, `options.up`, and ClientPIN subCommand
+/// from a `CTAPHID_CBOR` payload (`[cmd, cbor_params...]`).
+///
+/// Returns `None` if the payload is empty, or if a command requiring CBOR
+/// parameters has malformed CBOR, duplicate map keys, or trailing bytes.
 pub fn parse_ctap_request(payload: &[u8]) -> Option<CtapRequestInfo> {
     let (&cmd, body) = payload.split_first()?;
-    if cmd != CTAP2_CMD_MAKE_CREDENTIAL && cmd != CTAP2_CMD_GET_ASSERTION {
+    if !matches!(
+        cmd,
+        CTAP2_CMD_MAKE_CREDENTIAL | CTAP2_CMD_GET_ASSERTION | CTAP2_CMD_CLIENT_PIN
+    ) {
         return Some(CtapRequestInfo {
             cmd,
             rp_id: None,
             user_presence: None,
+            client_pin_subcmd: None,
         });
     }
 
     let mut decoder = CborDecoder::new(body);
-    let Some(CborValue::Map(entries)) = decoder.decode(0) else {
-        return Some(CtapRequestInfo {
-            cmd,
-            rp_id: None,
-            user_presence: None,
-        });
+    let CborValue::Map(entries) = decoder.decode(0)? else {
+        return None;
     };
+    if decoder.pos != body.len() {
+        return None;
+    }
 
-    let (rp_id, user_presence) = match cmd {
+    let (rp_id, user_presence, client_pin_subcmd) = match cmd {
         CTAP2_CMD_MAKE_CREDENTIAL => {
             let rp_id = match map_get_uint(&entries, 2) {
                 Some(CborValue::Map(rp)) => map_get_text(rp, "id").map(str::to_string),
                 _ => None,
             };
-            (rp_id, None)
+            (rp_id, None, None)
         }
         CTAP2_CMD_GET_ASSERTION => {
             let rp_id = match map_get_uint(&entries, 1) {
@@ -224,16 +239,100 @@ pub fn parse_ctap_request(payload: &[u8]) -> Option<CtapRequestInfo> {
                 Some(CborValue::Map(opts)) => map_get_bool(opts, "up"),
                 _ => None,
             };
-            (rp_id, up)
+            (rp_id, up, None)
         }
-        _ => (None, None),
+        CTAP2_CMD_CLIENT_PIN => {
+            let subcmd = match map_get_uint(&entries, 2) {
+                Some(CborValue::Uint(n)) => Some(*n),
+                _ => None,
+            };
+            // Optional `permissionsRPID` (0x0a) when requesting a scoped PIN/UV token.
+            let rp_id = match map_get_uint(&entries, 0x0a) {
+                Some(CborValue::Text(id)) => Some(id.clone()),
+                _ => None,
+            };
+            (rp_id, None, subcmd)
+        }
+        _ => (None, None, None),
     };
 
     Some(CtapRequestInfo {
         cmd,
         rp_id,
         user_presence,
+        client_pin_subcmd,
     })
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum BrokerDecision {
+    Allow {
+        notify_rp: Option<Option<String>>,
+    },
+    DenyCtapHid(u8),
+    DenyCtap2(u8),
+}
+
+/// Strictly gate guest CTAPHID/CTAP2 commands before forwarding to the physical YubiKey.
+///
+/// Blocks legacy CTAP1/U2F (`MSG`), `LOCK`, destructive/admin CTAP2 commands
+/// (`Reset`, `setPIN`/`changePIN`, `CredentialManagement`, `Config`, vendor
+/// commands), and any RP ID outside `allowed_rp_ids`.
+pub fn evaluate_ctaphid_policy(
+    msg: &CtapHidMessage,
+    allowed_rp_ids: &[String],
+) -> BrokerDecision {
+    match msg.cmd {
+        CTAPHID_CMD_PING | CTAPHID_CMD_WINK => BrokerDecision::Allow { notify_rp: None },
+        CTAPHID_CMD_CBOR => {
+            let Some(info) = parse_ctap_request(&msg.payload) else {
+                return BrokerDecision::DenyCtapHid(CTAPHID_ERR_INVALID_PAR);
+            };
+            match info.cmd {
+                CTAP2_CMD_GET_INFO | CTAP2_CMD_GET_NEXT_ASSERTION => {
+                    BrokerDecision::Allow { notify_rp: None }
+                }
+                CTAP2_CMD_SELECTION => BrokerDecision::Allow {
+                    notify_rp: Some(None),
+                },
+                CTAP2_CMD_MAKE_CREDENTIAL | CTAP2_CMD_GET_ASSERTION => {
+                    if !is_rp_id_allowed(info.rp_id.as_deref(), allowed_rp_ids) {
+                        return BrokerDecision::DenyCtap2(CTAP2_ERR_OPERATION_DENIED);
+                    }
+                    let notify_rp = if info.user_presence != Some(false) {
+                        Some(info.rp_id)
+                    } else {
+                        None
+                    };
+                    BrokerDecision::Allow { notify_rp }
+                }
+                CTAP2_CMD_CLIENT_PIN => {
+                    let allowed_subcmd = matches!(
+                        info.client_pin_subcmd,
+                        Some(
+                            CLIENT_PIN_SUBCMD_GET_RETRIES
+                                | CLIENT_PIN_SUBCMD_GET_KEY_AGREEMENT
+                                | CLIENT_PIN_SUBCMD_GET_PIN_TOKEN
+                                | CLIENT_PIN_SUBCMD_GET_PIN_UV_TOKEN_USING_UV_WITH_PERMISSIONS
+                                | CLIENT_PIN_SUBCMD_GET_UV_RETRIES
+                                | CLIENT_PIN_SUBCMD_GET_PIN_UV_TOKEN_USING_PIN_WITH_PERMISSIONS
+                        )
+                    );
+                    if !allowed_subcmd {
+                        return BrokerDecision::DenyCtap2(CTAP2_ERR_OPERATION_DENIED);
+                    }
+                    if let Some(rp_id) = info.rp_id.as_deref()
+                        && !is_rp_id_allowed(Some(rp_id), allowed_rp_ids)
+                    {
+                        return BrokerDecision::DenyCtap2(CTAP2_ERR_OPERATION_DENIED);
+                    }
+                    BrokerDecision::Allow { notify_rp: None }
+                }
+                _ => BrokerDecision::DenyCtap2(CTAP2_ERR_INVALID_COMMAND),
+            }
+        }
+        _ => BrokerDecision::DenyCtapHid(CTAPHID_ERR_INVALID_CMD),
+    }
 }
 
 /// Check whether `rp_id` is allowed by `allowed_rp_ids`.
@@ -317,15 +416,22 @@ impl FidoLock {
             .write(true)
             .truncate(false)
             .mode(0o600)
+            .custom_flags(libc::O_NOFOLLOW)
             .open(path)
             .with_context(|| format!("failed to open FIDO lock {}", path.display()))?;
-        let _ = fs::set_permissions(path, fs::Permissions::from_mode(0o600));
+        let _ = file.set_permissions(fs::Permissions::from_mode(0o600));
 
         // SAFETY: `file` is open and stays alive for the lifetime of `FidoLock`.
-        let rc = unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_EX) };
-        if rc != 0 {
-            return Err(io::Error::last_os_error())
-                .with_context(|| format!("flock failed on {}", path.display()));
+        loop {
+            let rc = unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_EX) };
+            if rc == 0 {
+                break;
+            }
+            let err = io::Error::last_os_error();
+            if err.kind() == io::ErrorKind::Interrupted {
+                continue;
+            }
+            return Err(err).with_context(|| format!("flock failed on {}", path.display()));
         }
         Ok(Self { file })
     }
@@ -371,8 +477,22 @@ fn read_hidraw_packet_timeout(dev: &mut File, timeout: Duration) -> io::Result<O
         if rc == 0 {
             return Ok(None);
         }
+        if (pfd.revents & (libc::POLLHUP | libc::POLLERR | libc::POLLNVAL)) != 0
+            && (pfd.revents & libc::POLLIN) == 0
+        {
+            return Err(io::Error::new(
+                io::ErrorKind::BrokenPipe,
+                "hidraw device disconnected",
+            ));
+        }
         let mut buf = [0u8; CTAPHID_REPORT_LEN + 1];
         let n = dev.read(&mut buf)?;
+        if n == 0 {
+            return Err(io::Error::new(
+                io::ErrorKind::UnexpectedEof,
+                "hidraw device closed",
+            ));
+        }
         if n == CTAPHID_REPORT_LEN {
             let mut pkt = [0u8; CTAPHID_REPORT_LEN];
             pkt.copy_from_slice(&buf[..CTAPHID_REPORT_LEN]);
@@ -425,7 +545,21 @@ fn physical_ctaphid_init(dev: &mut File, nonce: [u8; 8]) -> Result<InitResponse>
     }
 }
 
-fn send_notify_banner(project_name: &str, rp_id: Option<&str>) {
+fn send_notify_banner(
+    project_name: &str,
+    rp_id: Option<&str>,
+    last_notify: &Mutex<Option<Instant>>,
+) {
+    {
+        let mut guard = last_notify.lock().unwrap_or_else(|e| e.into_inner());
+        let now = Instant::now();
+        if let Some(prev) = *guard
+            && now.duration_since(prev) < NOTIFY_MIN_INTERVAL
+        {
+            return;
+        }
+        *guard = Some(now);
+    }
     let summary = format!("sanpedro [{project_name}] — Touch YubiKey");
     let body = match rp_id {
         Some(rp) if !rp.is_empty() => format!("RP: {rp}"),
@@ -482,6 +616,7 @@ fn forward_transaction(
     stream: &mut UnixStream,
     msg: &CtapHidMessage,
     cfg: &FidoBrokerConfig,
+    stop: &AtomicBool,
 ) -> Result<()> {
     let _guard = FidoLock::acquire_blocking(&cfg.lock_path)?;
     let (mut dev, _dev_path) = open_physical_fido_device()?;
@@ -502,6 +637,10 @@ fn forward_transaction(
     let deadline = Instant::now() + TRANSACTION_TIMEOUT;
 
     loop {
+        if stop.load(Ordering::Relaxed) {
+            send_physical_cancel(&mut dev, real_cid);
+            return Ok(());
+        }
         let now = Instant::now();
         if now >= deadline {
             send_physical_cancel(&mut dev, real_cid);
@@ -547,6 +686,11 @@ fn forward_transaction(
                             && packet_cid(&guest_pkt) == msg.cid
                         {
                             send_physical_cancel(&mut dev, real_cid);
+                        } else {
+                            let _ = write_hid_packet(
+                                stream,
+                                &error_packet(packet_cid(&guest_pkt), CTAPHID_ERR_CHANNEL_BUSY),
+                            );
                         }
                     }
                 }
@@ -558,9 +702,18 @@ fn forward_transaction(
             }
         }
 
+        if (pfds[0].revents & (libc::POLLHUP | libc::POLLERR | libc::POLLNVAL)) != 0
+            && (pfds[0].revents & libc::POLLIN) == 0
+        {
+            return Err(anyhow!("physical FIDO2 device disconnected"));
+        }
+
         if (pfds[0].revents & libc::POLLIN) != 0 {
             let mut raw = [0u8; CTAPHID_REPORT_LEN + 1];
             let n = dev.read(&mut raw)?;
+            if n == 0 {
+                return Err(anyhow!("physical FIDO2 device closed"));
+            }
             let mut pkt = if n == CTAPHID_REPORT_LEN {
                 let mut p = [0u8; CTAPHID_REPORT_LEN];
                 p.copy_from_slice(&raw[..CTAPHID_REPORT_LEN]);
@@ -582,15 +735,19 @@ fn forward_transaction(
                 continue;
             }
 
-            let mut forwarded = pkt;
-            set_packet_cid(&mut forwarded, msg.cid);
-            write_hid_packet(stream, &forwarded)?;
-
+            // Validate reassembly before forwarding so corrupt packets are never
+            // followed by an extra CTAPHID_ERR_OTHER on the same channel.
             match resp_asm.push(&pkt) {
-                Ok(Some(done)) if done.cmd == msg.cmd || done.cmd == CTAPHID_CMD_ERROR => {
-                    return Ok(());
+                Ok(done_opt) => {
+                    let mut forwarded = pkt;
+                    set_packet_cid(&mut forwarded, msg.cid);
+                    write_hid_packet(stream, &forwarded)?;
+                    if let Some(done) = done_opt
+                        && (done.cmd == msg.cmd || done.cmd == CTAPHID_CMD_ERROR)
+                    {
+                        return Ok(());
+                    }
                 }
-                Ok(_) => {}
                 Err(_) => {
                     let _ = write_hid_packet(stream, &error_packet(msg.cid, CTAPHID_ERR_OTHER));
                     return Ok(());
@@ -600,12 +757,39 @@ fn forward_transaction(
     }
 }
 
-fn handle_guest_connection(mut stream: UnixStream, cfg: Arc<FidoBrokerConfig>) {
+struct ActiveConnGuard(Arc<AtomicUsize>);
+
+impl Drop for ActiveConnGuard {
+    fn drop(&mut self) {
+        self.0.fetch_sub(1, Ordering::AcqRel);
+    }
+}
+
+fn next_valid_cid(next_cid: &mut u32) -> u32 {
+    let cid = *next_cid;
+    let mut candidate = cid.wrapping_add(1);
+    if candidate == 0 || candidate == CTAPHID_BROADCAST_CID {
+        candidate = 0x0001_0001;
+    }
+    *next_cid = candidate;
+    cid
+}
+
+fn handle_guest_connection(
+    mut stream: UnixStream,
+    cfg: Arc<FidoBrokerConfig>,
+    stop: Arc<AtomicBool>,
+    last_notify: Arc<Mutex<Option<Instant>>>,
+    _conn_guard: ActiveConnGuard,
+) {
     let mut asm = CtapHidAssembler::new();
     let mut next_cid: u32 = 0x0001_0001;
     let mut valid_cids: HashSet<u32> = HashSet::new();
 
     loop {
+        if stop.load(Ordering::Relaxed) {
+            return;
+        }
         let pkt = match sanpedro_proto::fido::read_hid_packet(&mut stream) {
             Ok(Some(pkt)) => pkt,
             Ok(None) | Err(_) => return,
@@ -638,6 +822,13 @@ fn handle_guest_connection(mut stream: UnixStream, cfg: Arc<FidoBrokerConfig>) {
                     write_hid_packet(&mut stream, &error_packet(msg.cid, CTAPHID_ERR_INVALID_LEN));
                 continue;
             }
+            if msg.cid == CTAPHID_BROADCAST_CID && valid_cids.len() >= MAX_CIDS_PER_CONNECTION {
+                let _ = write_hid_packet(
+                    &mut stream,
+                    &error_packet(msg.cid, CTAPHID_ERR_CHANNEL_BUSY),
+                );
+                continue;
+            }
             let mut nonce = [0u8; 8];
             nonce.copy_from_slice(&msg.payload);
 
@@ -665,8 +856,7 @@ fn handle_guest_connection(mut stream: UnixStream, cfg: Arc<FidoBrokerConfig>) {
             };
 
             let assigned_cid = if msg.cid == CTAPHID_BROADCAST_CID {
-                let cid = next_cid;
-                next_cid = next_cid.wrapping_add(1).max(0x0001_0001);
+                let cid = next_valid_cid(&mut next_cid);
                 valid_cids.insert(cid);
                 cid
             } else {
@@ -693,27 +883,27 @@ fn handle_guest_connection(mut stream: UnixStream, cfg: Arc<FidoBrokerConfig>) {
             continue;
         }
 
-        if msg.cmd == CTAPHID_CMD_CBOR {
-            let Some(info) = parse_ctap_request(&msg.payload) else {
-                let _ =
-                    write_hid_packet(&mut stream, &error_packet(msg.cid, CTAPHID_ERR_INVALID_PAR));
+        match evaluate_ctaphid_policy(&msg, &cfg.allowed_rp_ids) {
+            BrokerDecision::Allow { notify_rp } => {
+                if let Some(rp) = notify_rp {
+                    send_notify_banner(&cfg.project_name, rp.as_deref(), &last_notify);
+                }
+            }
+            BrokerDecision::DenyCtapHid(code) => {
+                if write_hid_packet(&mut stream, &error_packet(msg.cid, code)).is_err() {
+                    return;
+                }
                 continue;
-            };
-            if info.cmd == CTAP2_CMD_MAKE_CREDENTIAL || info.cmd == CTAP2_CMD_GET_ASSERTION {
-                if !is_rp_id_allowed(info.rp_id.as_deref(), &cfg.allowed_rp_ids) {
-                    if write_ctap2_error(&mut stream, msg.cid, CTAP2_ERR_OPERATION_DENIED).is_err()
-                    {
-                        return;
-                    }
-                    continue;
+            }
+            BrokerDecision::DenyCtap2(code) => {
+                if write_ctap2_error(&mut stream, msg.cid, code).is_err() {
+                    return;
                 }
-                if info.user_presence != Some(false) {
-                    send_notify_banner(&cfg.project_name, info.rp_id.as_deref());
-                }
+                continue;
             }
         }
 
-        if let Err(err) = forward_transaction(&mut stream, &msg, &cfg) {
+        if let Err(err) = forward_transaction(&mut stream, &msg, &cfg, &stop) {
             eprintln!(
                 "[sanpedro-fido] transaction failed for '{}': {err}",
                 cfg.project_name
@@ -752,6 +942,8 @@ impl FidoBrokerGuard {
         let stop = Arc::new(AtomicBool::new(false));
         let stop_clone = Arc::clone(&stop);
         let cfg = Arc::new(cfg);
+        let active_conns = Arc::new(AtomicUsize::new(0));
+        let last_notify = Arc::new(Mutex::new(None));
 
         let handle = thread::Builder::new()
             .name("sanpedro-fido-broker".into())
@@ -759,11 +951,32 @@ impl FidoBrokerGuard {
                 while !stop_clone.load(Ordering::Relaxed) {
                     match listener.accept() {
                         Ok((stream, _)) => {
+                            let prev = active_conns.fetch_add(1, Ordering::AcqRel);
+                            if prev >= MAX_FIDO_CONNECTIONS {
+                                active_conns.fetch_sub(1, Ordering::AcqRel);
+                                drop(stream);
+                                continue;
+                            }
                             let _ = stream.set_nonblocking(false);
+                            let guard = ActiveConnGuard(Arc::clone(&active_conns));
                             let cfg_conn = Arc::clone(&cfg);
-                            let _ = thread::Builder::new()
+                            let stop_conn = Arc::clone(&stop_clone);
+                            let notify_conn = Arc::clone(&last_notify);
+                            if thread::Builder::new()
                                 .name("sanpedro-fido-conn".into())
-                                .spawn(move || handle_guest_connection(stream, cfg_conn));
+                                .spawn(move || {
+                                    handle_guest_connection(
+                                        stream,
+                                        cfg_conn,
+                                        stop_conn,
+                                        notify_conn,
+                                        guard,
+                                    )
+                                })
+                                .is_err()
+                            {
+                                // `guard` dropped here if spawn failed, decrementing count.
+                            }
                         }
                         Err(e) if e.kind() == io::ErrorKind::WouldBlock => {
                             thread::sleep(Duration::from_millis(50));
@@ -791,9 +1004,6 @@ impl Drop for FidoBrokerGuard {
         let _ = fs::remove_file(&self.sock_path);
     }
 }
-
-// Keep unused-constant warnings clean if CTAPHID_TYPE_INIT is only used via helpers.
-const _: u8 = CTAPHID_TYPE_INIT;
 
 #[cfg(test)]
 mod tests {
@@ -877,13 +1087,157 @@ mod tests {
     fn parse_ctap_request_handles_malformed_and_other_commands() {
         assert_eq!(parse_ctap_request(&[]), None);
         // getInfo (0x04)
-        let info = parse_ctap_request(&[0x04]).unwrap();
-        assert_eq!(info.cmd, 0x04);
+        let info = parse_ctap_request(&[CTAP2_CMD_GET_INFO]).unwrap();
+        assert_eq!(info.cmd, CTAP2_CMD_GET_INFO);
         assert_eq!(info.rp_id, None);
-        // Truncated CBOR for makeCredential
-        let bad = parse_ctap_request(&[CTAP2_CMD_MAKE_CREDENTIAL, 0xa5, 0x01]).unwrap();
-        assert_eq!(bad.cmd, CTAP2_CMD_MAKE_CREDENTIAL);
-        assert_eq!(bad.rp_id, None);
+        // Truncated CBOR for makeCredential is rejected.
+        assert_eq!(
+            parse_ctap_request(&[CTAP2_CMD_MAKE_CREDENTIAL, 0xa5, 0x01]),
+            None
+        );
+
+        // Duplicate CBOR map keys are rejected (prevents last-key-wins RP bypass).
+        let mut dup = vec![CTAP2_CMD_GET_ASSERTION, 0xa2]; // map(2)
+        cbor_uint(&mut dup, 1);
+        cbor_text(&mut dup, "github.com");
+        cbor_uint(&mut dup, 1);
+        cbor_text(&mut dup, "evil.com");
+        assert_eq!(parse_ctap_request(&dup), None);
+
+        // Trailing garbage bytes after CBOR map are rejected.
+        let mut trailing = vec![CTAP2_CMD_GET_ASSERTION, 0xa1]; // map(1)
+        cbor_uint(&mut trailing, 1);
+        cbor_text(&mut trailing, "github.com");
+        trailing.push(0x00);
+        assert_eq!(parse_ctap_request(&trailing), None);
+    }
+
+    #[test]
+    fn evaluate_ctaphid_policy_blocks_u2f_lock_reset_and_pin_mutation() {
+        use sanpedro_proto::fido::{CTAP2_CMD_RESET, CTAPHID_CMD_LOCK, CTAPHID_CMD_MSG};
+
+        let allow = vec!["github.com".to_string()];
+
+        // U2F/CTAP1 MSG and LOCK are blocked.
+        let u2f = CtapHidMessage {
+            cid: 1,
+            cmd: CTAPHID_CMD_MSG,
+            payload: vec![0x00, 0x02, 0x03, 0x00],
+        };
+        assert_eq!(
+            evaluate_ctaphid_policy(&u2f, &allow),
+            BrokerDecision::DenyCtapHid(CTAPHID_ERR_INVALID_CMD)
+        );
+        let lock = CtapHidMessage {
+            cid: 1,
+            cmd: CTAPHID_CMD_LOCK,
+            payload: vec![10],
+        };
+        assert_eq!(
+            evaluate_ctaphid_policy(&lock, &allow),
+            BrokerDecision::DenyCtapHid(CTAPHID_ERR_INVALID_CMD)
+        );
+
+        // authenticatorReset (0x07) and CredentialManagement (0x0a) are blocked.
+        let reset = CtapHidMessage {
+            cid: 1,
+            cmd: CTAPHID_CMD_CBOR,
+            payload: vec![CTAP2_CMD_RESET],
+        };
+        assert_eq!(
+            evaluate_ctaphid_policy(&reset, &allow),
+            BrokerDecision::DenyCtap2(CTAP2_ERR_INVALID_COMMAND)
+        );
+        let cred_mgmt = CtapHidMessage {
+            cid: 1,
+            cmd: CTAPHID_CMD_CBOR,
+            payload: vec![0x0a, 0xa0],
+        };
+        assert_eq!(
+            evaluate_ctaphid_policy(&cred_mgmt, &allow),
+            BrokerDecision::DenyCtap2(CTAP2_ERR_INVALID_COMMAND)
+        );
+
+        // ClientPIN setPIN (0x03) / changePIN (0x04) are blocked; getRetries (0x01) allowed.
+        let mut set_pin = vec![CTAP2_CMD_CLIENT_PIN, 0xa2];
+        cbor_uint(&mut set_pin, 1);
+        cbor_uint(&mut set_pin, 1);
+        cbor_uint(&mut set_pin, 2);
+        cbor_uint(&mut set_pin, 0x03);
+        assert_eq!(
+            evaluate_ctaphid_policy(
+                &CtapHidMessage {
+                    cid: 1,
+                    cmd: CTAPHID_CMD_CBOR,
+                    payload: set_pin,
+                },
+                &allow
+            ),
+            BrokerDecision::DenyCtap2(CTAP2_ERR_OPERATION_DENIED)
+        );
+
+        let mut get_retries = vec![CTAP2_CMD_CLIENT_PIN, 0xa2];
+        cbor_uint(&mut get_retries, 1);
+        cbor_uint(&mut get_retries, 1);
+        cbor_uint(&mut get_retries, 2);
+        cbor_uint(&mut get_retries, CLIENT_PIN_SUBCMD_GET_RETRIES);
+        assert_eq!(
+            evaluate_ctaphid_policy(
+                &CtapHidMessage {
+                    cid: 1,
+                    cmd: CTAPHID_CMD_CBOR,
+                    payload: get_retries,
+                },
+                &allow
+            ),
+            BrokerDecision::Allow { notify_rp: None }
+        );
+
+        // Scoped ClientPIN token respects allowed_rp_ids.
+        let mut scoped_evil = vec![CTAP2_CMD_CLIENT_PIN, 0xa3];
+        cbor_uint(&mut scoped_evil, 1);
+        cbor_uint(&mut scoped_evil, 1);
+        cbor_uint(&mut scoped_evil, 2);
+        cbor_uint(
+            &mut scoped_evil,
+            CLIENT_PIN_SUBCMD_GET_PIN_UV_TOKEN_USING_PIN_WITH_PERMISSIONS,
+        );
+        cbor_uint(&mut scoped_evil, 0x0a);
+        cbor_text(&mut scoped_evil, "evil.com");
+        assert_eq!(
+            evaluate_ctaphid_policy(
+                &CtapHidMessage {
+                    cid: 1,
+                    cmd: CTAPHID_CMD_CBOR,
+                    payload: scoped_evil,
+                },
+                &allow
+            ),
+            BrokerDecision::DenyCtap2(CTAP2_ERR_OPERATION_DENIED)
+        );
+
+        // Allowed GetAssertion produces a touch notification banner.
+        let mut get_assert = vec![CTAP2_CMD_GET_ASSERTION, 0xa1];
+        cbor_uint(&mut get_assert, 1);
+        cbor_text(&mut get_assert, "github.com");
+        assert_eq!(
+            evaluate_ctaphid_policy(
+                &CtapHidMessage {
+                    cid: 1,
+                    cmd: CTAPHID_CMD_CBOR,
+                    payload: get_assert,
+                },
+                &allow
+            ),
+            BrokerDecision::Allow {
+                notify_rp: Some(Some("github.com".to_string()))
+            }
+        );
+
+        // next_valid_cid never allocates 0 or broadcast CID.
+        let mut next = CTAPHID_BROADCAST_CID - 1;
+        assert_eq!(next_valid_cid(&mut next), CTAPHID_BROADCAST_CID - 1);
+        assert_eq!(next, 0x0001_0001);
     }
 
     #[test]
