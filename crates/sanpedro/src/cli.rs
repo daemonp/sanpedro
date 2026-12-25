@@ -55,8 +55,8 @@ JAIL COMMANDS (target-first):
   sanpedro <JAIL> -- <CMD...>      Run a command inside the jail
   sanpedro <JAIL> <ACTION>         Operate on a specific jail (run `sanpedro <JAIL> --help`)
 
-  Actions: shell, exec, start, stop, restart, status, chrome, term (ghostty),
-           opencode, claude, agy, gh, autostart, desktop, upgrade, rm
+  Actions: shell, exec, start, stop, restart, status, logs, chrome, term (ghostty),
+           opencode, claude, agy, gh, autostart, desktop, edit, upgrade, rollback, rm
 
 SHELL COMPLETIONS:
   eval \"$(sanpedro completions zsh)\"     # zsh (dynamic jail-name completion)
@@ -181,9 +181,23 @@ pub enum GlobalCommand {
     },
     /// List configured jails, running state, backends, and OpenCode port
     #[command(alias = "ls")]
-    List,
+    List {
+        /// Output machine-readable JSON
+        #[arg(long)]
+        json: bool,
+    },
     /// Detailed status for all jails
-    Status,
+    Status {
+        /// Output machine-readable JSON
+        #[arg(long)]
+        json: bool,
+    },
+    /// Verify host prerequisites (KVM, libkrun, userns, btrfs, kernel, rootfs, Wayland, YubiKey)
+    Doctor {
+        /// Output machine-readable JSON
+        #[arg(long)]
+        json: bool,
+    },
     /// Reclaim stale rootfs.prev / staging trees and dangling Podman images
     Gc {
         /// Show what would be removed without deleting anything
@@ -244,7 +258,26 @@ struct JailCli {
 #[derive(Debug, Subcommand)]
 pub enum JailAction {
     /// Detailed status for this jail
-    Status,
+    Status {
+        /// Output machine-readable JSON
+        #[arg(long)]
+        json: bool,
+    },
+    /// View or follow host/guest logs (console, supervisor, passt, waypipe, display, dbus, pipewire, opencode, ...)
+    Logs {
+        /// Log stream name (default: `console`)
+        #[arg(default_value = "console")]
+        stream: String,
+        /// Number of trailing lines to show
+        #[arg(short = 'n', long, default_value_t = 100)]
+        lines: usize,
+        /// Follow log output as new lines are written
+        #[arg(short = 'f', long)]
+        follow: bool,
+        /// List available log files for this jail
+        #[arg(long)]
+        list: bool,
+    },
     /// Boot this jail (detached by default)
     Start {
         #[arg(long)]
@@ -313,8 +346,12 @@ pub enum JailAction {
         #[arg(trailing_var_arg = true, allow_hyphen_values = true)]
         args: Vec<String>,
     },
+    /// Open project.toml in $EDITOR and validate on save
+    Edit,
     /// Replace rootfs/ with a fresh snapshot of base/, preserving home/ and workspace/
     Upgrade,
+    /// Restore rootfs.prev back to rootfs/ (reversing the last upgrade)
+    Rollback,
     /// Remove this jail (requires confirmation before deleting home/ and workspace/)
     Rm {
         #[arg(long)]
@@ -340,9 +377,28 @@ pub enum Command {
         ram_mib: Option<u32>,
         mounts: Vec<String>,
     },
-    List,
+    List {
+        json: bool,
+    },
     Status {
         name: Option<String>,
+        json: bool,
+    },
+    Doctor {
+        json: bool,
+    },
+    Logs {
+        name: String,
+        stream: String,
+        lines: usize,
+        follow: bool,
+        list: bool,
+    },
+    Edit {
+        name: String,
+    },
+    Rollback {
+        name: String,
     },
     Start {
         name: String,
@@ -481,8 +537,9 @@ where
                 ram_mib: ram,
                 mounts,
             },
-            GlobalCommand::List => Command::List,
-            GlobalCommand::Status => Command::Status { name: None },
+            GlobalCommand::List { json } => Command::List { json },
+            GlobalCommand::Status { json } => Command::Status { name: None, json },
+            GlobalCommand::Doctor { json } => Command::Doctor { json },
             GlobalCommand::Gc { dry_run, no_podman } => Command::Gc { dry_run, no_podman },
             GlobalCommand::Completions { shell } => Command::Completions { shell },
             GlobalCommand::Complete {
@@ -541,7 +598,22 @@ where
     let parsed = JailCli::try_parse_from(&jail_argv)?;
 
     let cmd = match parsed.action.unwrap_or(JailAction::Shell) {
-        JailAction::Status => Command::Status { name: Some(jail) },
+        JailAction::Status { json } => Command::Status {
+            name: Some(jail),
+            json,
+        },
+        JailAction::Logs {
+            stream,
+            lines,
+            follow,
+            list,
+        } => Command::Logs {
+            name: jail,
+            stream,
+            lines,
+            follow,
+            list,
+        },
         JailAction::Start { foreground } => Command::Start {
             name: jail,
             foreground,
@@ -563,7 +635,9 @@ where
         JailAction::Claude { args } => Command::Claude { name: jail, args },
         JailAction::Agy { args } => Command::Agy { name: jail, args },
         JailAction::Gh { args } => Command::Gh { name: jail, args },
+        JailAction::Edit => Command::Edit { name: jail },
         JailAction::Upgrade => Command::Upgrade { name: jail },
+        JailAction::Rollback => Command::Rollback { name: jail },
         JailAction::Rm { yes } => Command::Rm { name: jail, yes },
     };
     Ok(cmd)
@@ -596,7 +670,11 @@ pub fn session_connect(command: &Command) -> Option<SessionConnect> {
         Command::Image { .. }
         | Command::Kernel { .. }
         | Command::Init { .. }
-        | Command::List
+        | Command::List { .. }
+        | Command::Doctor { .. }
+        | Command::Logs { .. }
+        | Command::Edit { .. }
+        | Command::Rollback { .. }
         | Command::Start { .. }
         | Command::Stop { .. }
         | Command::Restart { .. }
@@ -656,7 +734,11 @@ mod tests {
             ],
             &["sanpedro", "list"],
             &["sanpedro", "ls"],
+            &["sanpedro", "ls", "--json"],
             &["sanpedro", "status"],
+            &["sanpedro", "status", "--json"],
+            &["sanpedro", "doctor"],
+            &["sanpedro", "doctor", "--json"],
             &["sanpedro", "gc"],
             &["sanpedro", "gc", "--dry-run", "--no-podman"],
             &["sanpedro", "completions", "zsh"],
@@ -666,6 +748,12 @@ mod tests {
             &["sanpedro", "acme"],
             &["sanpedro", "acme", "shell"],
             &["sanpedro", "acme", "status"],
+            &["sanpedro", "acme", "status", "--json"],
+            &["sanpedro", "acme", "logs"],
+            &["sanpedro", "acme", "logs", "opencode", "-n", "50", "-f"],
+            &["sanpedro", "acme", "logs", "--list"],
+            &["sanpedro", "acme", "edit"],
+            &["sanpedro", "acme", "rollback"],
             &["sanpedro", "acme", "start"],
             &["sanpedro", "acme", "start", "--foreground"],
             &["sanpedro", "acme", "stop"],

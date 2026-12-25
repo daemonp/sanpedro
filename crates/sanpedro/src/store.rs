@@ -592,6 +592,85 @@ fn discard_partial_project(paths: &ProjectPaths) {
     let _ = fs::remove_dir_all(&paths.root);
 }
 
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct BuildMeta {
+    pub built_at: String,
+    pub git_sha: String,
+}
+
+pub const BUILD_META_FILENAME: &str = ".sanpedro-build.json";
+
+pub fn read_build_meta(rootfs_dir: &Path) -> Option<BuildMeta> {
+    let raw = fs::read_to_string(rootfs_dir.join(BUILD_META_FILENAME)).ok()?;
+    serde_json::from_str(&raw).ok()
+}
+
+pub fn is_rootfs_outdated(global: &GlobalConfig, paths: &ProjectPaths) -> bool {
+    let Some(base_meta) = read_build_meta(&base_rootfs_dir(global)) else {
+        return false;
+    };
+    match read_build_meta(&paths.rootfs) {
+        Some(proj_meta) => proj_meta != base_meta,
+        None => true,
+    }
+}
+
+pub fn rollback_project(global: &GlobalConfig, name: &str) -> Result<ProjectPaths> {
+    let (_proj, paths) = load_project(global, name)?;
+    let _lock = acquire_idle_vm_lock(&paths.vm_lock, name, "before rolling back")?;
+
+    let prev_meta = fs::symlink_metadata(&paths.rootfs_prev).with_context(|| {
+        format!(
+            "no previous rootfs snapshot found at {}; run `sanpedro {name} upgrade` first",
+            paths.rootfs_prev.display()
+        )
+    })?;
+    if prev_meta.file_type().is_symlink() || !prev_meta.is_dir() {
+        bail!(
+            "refusing to rollback: {} is not a real directory",
+            paths.rootfs_prev.display()
+        );
+    }
+
+    let swap_tmp = paths.root.join("rootfs.rollback");
+    if fs::symlink_metadata(&swap_tmp).is_ok() {
+        delete_rootfs(&swap_tmp)?;
+    }
+
+    let had_current = fs::symlink_metadata(&paths.rootfs).is_ok();
+    if had_current {
+        fs::rename(&paths.rootfs, &swap_tmp).with_context(|| {
+            format!(
+                "failed to stage current rootfs {} -> {}",
+                paths.rootfs.display(),
+                swap_tmp.display()
+            )
+        })?;
+    }
+
+    if let Err(err) = fs::rename(&paths.rootfs_prev, &paths.rootfs) {
+        if had_current {
+            let _ = fs::rename(&swap_tmp, &paths.rootfs);
+        }
+        return Err(err).with_context(|| {
+            format!(
+                "failed to restore {} -> {}",
+                paths.rootfs_prev.display(),
+                paths.rootfs.display()
+            )
+        });
+    }
+
+    if had_current && let Err(err) = fs::rename(&swap_tmp, &paths.rootfs_prev) {
+        // Current rootfs is already restored; keep previous at rootfs.rollback if rename fails.
+        eprintln!(
+            "warning: restored rootfs but could not rotate old rootfs to {}: {err}",
+            paths.rootfs_prev.display()
+        );
+    }
+    Ok(paths)
+}
+
 pub fn upgrade_project(global: &GlobalConfig, name: &str) -> Result<ProjectPaths> {
     let (_proj, paths) = load_project(global, name)?;
     // Hold the advisory lock for the whole upgrade. A probe-and-release check
@@ -1534,5 +1613,46 @@ mod tests {
         assert!(!idle_new.exists());
         assert!(idle_paths.rootfs.exists());
         assert!(busy_paths.rootfs_prev.exists());
+    }
+
+    #[test]
+    fn rollback_swaps_rootfs_and_prev_and_tracks_build_meta() {
+        let tmp = tempdir().unwrap();
+        let global = make_global(tmp.path());
+        let base = base_rootfs_dir(&global);
+        fs::write(
+            base.join(BUILD_META_FILENAME),
+            r#"{"built_at":"2026-12-25T00:00:00Z","git_sha":"aaa111"}"#,
+        )
+        .unwrap();
+
+        let (_, paths) = init_project(&global, "acme", None).unwrap();
+        assert!(!is_rootfs_outdated(&global, &paths));
+        // Rollback fails cleanly before any upgrade has occurred.
+        assert!(rollback_project(&global, "acme").is_err());
+
+        // Simulate a newer base image and upgrade.
+        fs::write(base.join("marker"), "v2").unwrap();
+        fs::write(
+            base.join(BUILD_META_FILENAME),
+            r#"{"built_at":"2026-12-25T01:00:00Z","git_sha":"bbb222"}"#,
+        )
+        .unwrap();
+        assert!(is_rootfs_outdated(&global, &paths));
+        upgrade_project(&global, "acme").unwrap();
+        assert!(!is_rootfs_outdated(&global, &paths));
+        assert_eq!(
+            fs::read_to_string(paths.rootfs.join("marker")).unwrap(),
+            "v2"
+        );
+
+        // Rollback restores v1 and keeps v2 at rootfs.prev.
+        rollback_project(&global, "acme").unwrap();
+        assert!(is_rootfs_outdated(&global, &paths));
+        assert!(!paths.rootfs.join("marker").exists());
+        assert_eq!(
+            fs::read_to_string(paths.rootfs_prev.join("marker")).unwrap(),
+            "v2"
+        );
     }
 }
