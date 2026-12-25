@@ -41,8 +41,8 @@ This creates `~/.local/share/sanpedro/projects/<name>/`:
 
 Verify creation:
 ```bash
-sanpedro list
-sanpedro status acme
+sanpedro ls
+sanpedro acme status
 ```
 
 ## 2. Configure `project.toml` (Optional)
@@ -89,15 +89,16 @@ Global defaults live in `~/.config/sanpedro/config.toml` (optional; fields: `dat
 ## 3. Boot and Launch GUI Apps
 
 ```bash
-sanpedro start acme                       # boot detached (auto-started by shell/exec/chrome/term/opencode)
-sanpedro shell acme                       # interactive shell in /workspace
-sanpedro exec acme -- ls -la              # run a one-off command
+sanpedro acme                             # interactive shell in /workspace (auto-starts VM)
+sanpedro acme start                       # boot detached
+sanpedro acme -- ls -la                   # shorthand for `exec`
+sanpedro acme exec -t -- htop             # exec with PTY
 
-sanpedro chrome acme                      # launch isolated Chromium (Wayland)
-sanpedro chrome acme https://example.com  # open a specific URL
-sanpedro term acme                        # launch Ghostty terminal (alias: `sanpedro ghostty acme`)
-sanpedro term acme -- btop                # run a command inside Ghostty
-sanpedro opencode-desktop acme            # launch OpenCode Desktop (also `sanpedro opencode acme desktop`)
+sanpedro acme chrome                      # launch isolated Chromium (Wayland)
+sanpedro acme chrome https://example.com  # open a specific URL
+sanpedro acme term                        # launch Ghostty terminal (alias: `sanpedro acme ghostty`)
+sanpedro acme term -- btop                # run a command inside Ghostty
+sanpedro acme opencode desktop            # launch OpenCode Desktop
 ```
 
 Bundled guest tools include `top`, `htop`, `btop`, `less`, `tree`, `lsof`, `strace`, `wl-clipboard`, `unzip`, `zip`, `git`, `tmux`, `ripgrep`, `fd`, `jq`, `curl`, `gh`, `fido2-token`, `python`/`uv`, `rust`/`cargo`/`rust-analyzer`, `llvm`/`clang`/`lld`, `opencode`, `claude`, `agy`, and `browse`.
@@ -108,72 +109,77 @@ San Pedro's guest agent runs enabled XDG `.desktop` entries from `/etc/xdg/autos
 
 ```bash
 # Auto-launch Chromium, Ghostty, or OpenCode Desktop whenever the VM boots
-sanpedro autostart acme enable chromium
-sanpedro autostart acme enable chromium https://app.acme.com
-sanpedro autostart acme enable ghostty
-sanpedro autostart acme enable opencode-desktop
+sanpedro acme autostart enable chromium
+sanpedro acme autostart enable chromium https://app.acme.com
+sanpedro acme autostart enable ghostty
+sanpedro acme autostart enable opencode-desktop
 
 # Or install a custom .desktop file into the guest's ~/.config/autostart/
-sanpedro autostart acme enable ./my-app.desktop
+sanpedro acme autostart enable ./my-app.desktop
 
 # Inspect or disable
-sanpedro autostart acme list
-sanpedro autostart acme disable chromium
+sanpedro acme autostart list
+sanpedro acme autostart disable chromium
 ```
 
 To add one-click launchers to the host app menu (`~/.local/share/applications/sanpedro-<name>-{chromium,ghostty,opencode-desktop}.desktop`):
 
 ```bash
-sanpedro desktop acme install
-sanpedro desktop acme remove
+sanpedro acme desktop install
+sanpedro acme desktop remove
 ```
 
 ## 5. Set Up OpenCode and Other AI Tools
 
 On first boot, San Pedro seeds `~/.config/opencode/opencode.json` (mode `0600`) with the `browse` MCP server (`/usr/local/bin/browse mcp`) and `@anthonyhaussman/opencode-agy-auth` plugin, never overwriting an existing `opencode.json`/`opencode.jsonc`. No host credentials are copied.
 
-San Pedro also seeds `~/.config/opencode/service.json` with `hostname = "0.0.0.0"` and the project's assigned `port` so client VMs never collide on OpenCode's default port (`49374`).
+San Pedro also seeds `~/.config/opencode/service.json` with `hostname = "0.0.0.0"` and the jail's assigned `port` so jails never collide on OpenCode's default port (`49374`).
 
 ```bash
 # Interactive CLIs (run in /workspace inside the VM)
-sanpedro opencode acme
-sanpedro claude acme
-sanpedro agy acme
-sanpedro gh acme auth login
+sanpedro acme opencode
+sanpedro acme claude
+sanpedro acme agy
+sanpedro acme gh auth login
 
-# Managed headless OpenCode server (mapped to project's port on 0.0.0.0)
-sanpedro opencode acme start
-sanpedro opencode acme status
-sanpedro opencode acme logs --lines 100
-sanpedro opencode acme attach             # attach host `opencode --server`
-sanpedro opencode acme stop
+# Managed headless OpenCode server
+sanpedro acme opencode start
+sanpedro acme opencode status
+sanpedro acme opencode logs --lines 100
+sanpedro acme opencode attach             # attach host `opencode --server`
+sanpedro acme opencode stop
 
 # One-time pairing link + QR code
-sanpedro opencode acme pair
-sanpedro opencode acme pair --url http://<host-lan-ip>:<port>
-sanpedro opencode acme pair --remote --yes
+sanpedro acme opencode pair
+sanpedro acme opencode pair --url http://<host-lan-ip>:<port>
+sanpedro acme opencode pair --remote --yes
 ```
 
-**TSI pairing note:** Inside the guest, TSI reports dummy IP `203.0.113.1`. On the host, use `http://127.0.0.1:<port>/...`; for another device on your LAN or tailnet, pass `--url http://<host-ip>:<port>`.
+**Pairing note:** Under `net = "tsi"`, `pair` auto-detects the host LAN IP (pass `--url http://127.0.0.1:<port>` for local-only). Under `net = "passt"`, default forwards bind `127.0.0.1:<port>` only.
 
 ## 6. Authenticate Inside the Guest
 
-- **YubiKey FIDO2/WebAuthn:** Enabled automatically when `yubikey.fido2 = true` and the custom kernel exists. Verify with `sanpedro exec acme -- fido2-token -L`. All VMs serialize access through `~/.local/share/sanpedro/run/fido2.lock` and show a host `notify-send` prompt when touch is required.
-- **Browser pairing for `browse` MCP:** `browse` is already baked into the guest image at `/usr/local/bin/browse`. Do **not** run `curl ... | bash` or install a second copy into `~/.local/bin/browse`. Inside the project VM, install the browser extension in the isolated Chromium and run `/usr/local/bin/browse pair` (the guest MCP server also uses `/usr/local/bin/browse mcp`) to keep browser sessions isolated per client.
-- **Cold plugin download:** The first `opencode` run in a new project downloads `@anthonyhaussman/opencode-agy-auth` into that client's isolated `~/.cache/opencode/npm` and may take a minute or two.
+- **YubiKey FIDO2/WebAuthn:** Enabled automatically when `yubikey.fido2 = true` and the custom kernel exists. Verify with `sanpedro acme -- fido2-token -L`. All VMs serialize access through `~/.local/share/sanpedro/run/fido2.lock` and show a host `notify-send` prompt when touch is required.
+- **Browser pairing for `browse` MCP:** `browse` is already baked into the guest image at `/usr/local/bin/browse`. Do **not** run `curl ... | bash` or install a second copy into `~/.local/bin/browse`. Inside the jail, install the browser extension in the isolated Chromium and run `/usr/local/bin/browse pair` (the guest MCP server also uses `/usr/local/bin/browse mcp`) to keep browser sessions isolated per jail.
+- **Cold plugin download:** The first `opencode` run in a new jail downloads `@anthonyhaussman/opencode-agy-auth` into that jail's isolated `~/.cache/opencode/npm` and may take a minute or two.
 
 ## 7. Maintain, Upgrade, and Troubleshoot
 
 ```bash
-sanpedro stop acme                        # graceful shutdown
-sanpedro stop acme --force                # terminate immediately if graceful times out
-sanpedro upgrade acme                     # refresh rootfs/ from base/; preserves home/ and workspace/
-sanpedro rm acme                          # delete project (prompts for confirmation)
+sanpedro doctor                           # check host prerequisites
+sanpedro acme edit                        # edit project.toml in $EDITOR + validate on save
+sanpedro acme stop                        # graceful shutdown
+sanpedro acme stop --force                # terminate immediately if graceful times out
+sanpedro acme restart                     # stop + start
+sanpedro acme upgrade                     # refresh rootfs/ from base/; preserves home/ and workspace/
+sanpedro acme rollback                    # restore rootfs.prev back to rootfs/
+sanpedro acme rm                          # delete jail (prompts for confirmation)
 ```
 
 Logs to check when something goes wrong:
-- VM boot / agent: `~/.local/share/sanpedro/projects/<name>/run/console.log`
-- Display bridge: `sanpedro exec <name> -- cat /home/sanpedro/.local/state/sanpedro/display.log`
-- OpenCode server: `sanpedro opencode <name> logs`
-- Autostart apps: `sanpedro exec <name> -- ls /home/sanpedro/.local/state/sanpedro/` (`autostart-<id>.log`)
-- GUI apps: `chromium.log`, `ghostty.log` under `/home/sanpedro/.local/state/sanpedro/`
+```bash
+sanpedro acme logs --list                 # list available host & guest logs
+sanpedro acme logs console -f             # follow VM boot / PID 1 console
+sanpedro acme logs display                # sommelier / waypipe display bridge
+sanpedro acme logs opencode               # headless opencode serve
+```

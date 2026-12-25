@@ -88,25 +88,31 @@ crates/
 │       └── service.rs      Supervised background services & handle_launch_gui
 └── sanpedro/                  Host CLI (`sanpedro`)
     └── src/
-        ├── cli.rs          clap command tree & Socket/Timeout SessionConnect policy
+        ├── cli.rs          Target-first clap command tree & SessionConnect timeout policy
         ├── client.rs       AgentClient (connect, timeout, exec_piped, exec_pty, exec_quiet)
-        ├── commands.rs     Command handlers, argv builders, .desktop autostart & host launchers
+        ├── commands.rs     Command handlers, logs, edit, rollback, .desktop autostart & launchers
+        ├── completions.rs  Dynamic zsh/bash/fish tab completion (live jail names + subcommands)
         ├── config.rs       GlobalConfig/ProjectConfig TOML parsing & forbidden mount checks
         ├── display.rs      Host display backend planning & Waypipe sidecar guard
-        ├── fido.rs         Host CTAP2 HID broker, shared fido2.lock, RP ID allowlist, notify-send
+        ├── doctor.rs       Host readiness checks (KVM, libkrun, userns, btrfs, kernel, Wayland, FIDO)
+        ├── fido.rs         Host CTAP2 HID broker, shared fido2.lock, strict allowlist, notify-send
         ├── krun_ffi.rs     Dynamic libkrun bindings via libloading
         ├── lock.rs         Exclusive vm.lock flock & stale run-file cleanup
-        ├── net.rs          Network backend planning (`tsi`)
-        ├── preflight.rs    Pre-boot validation (kernel, libkrun, mounts, display)
-        ├── store.rs        Project CRUD, btrfs snapshots, port allocation, upgrades
+        ├── net.rs          Network backend planning (`tsi` and `passt` sidecar)
+        ├── preflight.rs    Pre-boot validation (kernel, libkrun, mounts, display, passt/waypipe)
+        ├── store.rs        Jail CRUD, btrfs snapshots, port allocation, upgrades & rollback
+        ├── userns.rs       Rootless passthrough user namespace (`newuidmap`/`newgidmap`)
         └── vm.rs           VM launch/stop lifecycle & OpenCode service sync
 rootfs/
-├── Containerfile           Arch guest image (sommelier, Chromium, Ghostty, AI CLIs, toolchains)
-├── build.sh                Builds musl agent, podman image, exports btrfs subvolume + zstd:15
+├── Containerfile           Arch guest image (sommelier, Chromium, Ghostty, WireGuard, toolchains)
+├── build.sh                Builds musl agent + CLI, podman image, btrfs subvolume + zstd:15
+├── chromium-flags.conf     Default Chromium Wayland flags
 ├── opencode-default.json   Default credential-free OpenCode config (/usr/share/sanpedro/opencode.json)
+├── pipewire-virtio-snd.conf PipeWire virtio-snd guest tuning
+├── starship.toml           Guest Starship prompt showing jail hostname
 └── zshrc                   Cleaned-up microVM zsh config (/usr/share/sanpedro/zshrc)
 kernel/
-├── Containerfile           Builds libkrun/linux v5.6.4-6.12.115 w/ HID/HIDRAW/UHID enabled
+├── Containerfile           Builds libkrun/linux v5.6.4-6.12.115 w/ HID/UHID + WireGuard/nftables
 └── build.sh                Shallow git clone + archive fetch (cached in ~/.cache/sanpedro/kernel/)
 tests/
 └── e2e_smoke.sh            End-to-end multi-VM smoke test (isolation, RO mounts, opencode, Hyprland)
@@ -119,10 +125,13 @@ tests/
 ## Prerequisites
 
 - Linux x86_64 host with KVM (`/dev/kvm`), `libkrun` (+ `libkrunfw5` for fallback)
+- `newuidmap` / `newgidmap` (`shadow`) with `/etc/subuid` and `/etc/subgid` configured for your user
 - Rootless `podman` (for building the base rootfs and custom kernel)
 - `btrfs` filesystem recommended at `~/.local/share/sanpedro` (falls back to plain directories)
 - Rust toolchain with `x86_64-unknown-linux-musl` target installed
-- Optional: Wayland compositor (Hyprland), `notify-send` (for YubiKey touch prompts), `jq`, `curl`, `flock` (for `tests/e2e_smoke.sh`)
+- Optional: `passt` (for `net = "passt"` / in-jail WireGuard), `waypipe` (for `display = "waypipe"`), Wayland compositor (e.g. Hyprland), `notify-send` (for YubiKey touch prompts), `opencode` (for `attach`), `jq`/`curl`/`flock` (for `tests/e2e_smoke.sh`)
+
+Run `sanpedro doctor` at any time to verify host prerequisites in one pass.
 
 ---
 
@@ -131,88 +140,125 @@ tests/
 ```bash
 # Build host CLI (and run checks)
 cargo build --release -p sanpedro
-cargo clippy --workspace --all-targets --offline -- -D warnings
-cargo test --workspace --offline
+cargo clippy --workspace --all-targets -- -D warnings
+cargo test --workspace
+
+# Verify host prerequisites
+./target/release/sanpedro doctor
 
 # Build immutable base Arch guest rootfs -> ~/.local/share/sanpedro/rootfs/base
 ./target/release/sanpedro image build
 
-# Build custom microVM kernel (enables YubiKey FIDO2/WebAuthn via UHID)
+# Build custom microVM kernel (enables YubiKey FIDO2 UHID + WireGuard/nftables)
 # -> ~/.local/share/sanpedro/kernel/vmlinux
 ./target/release/sanpedro kernel build
 ```
 
-Note: `SANPEDRO_BTRFS_COMPRESS_LEVEL` (default `15`, range `0..15`) controls `zstd` recompression in `rootfs/build.sh`. `SANPEDRO_DATA_DIR` overrides `~/.local/share/sanpedro`.
+Note: `SANPEDRO_BTRFS_COMPRESS_LEVEL` (default `15`, range `0..15`) controls `zstd` recompression in `rootfs/build.sh`. `SANPEDRO_DATA_DIR` (or `XDG_DATA_HOME`) overrides `~/.local/share/sanpedro`.
+
+### Shell Completions
+
+San Pedro ships dynamic shell completions that complete live jail names (annotated with running/stopped state, network backend, and port), subcommands, log streams, and flags:
+
+```bash
+# zsh (~/.zshrc)
+eval "$(sanpedro completions zsh)"
+
+# bash (~/.bashrc)
+eval "$(sanpedro completions bash)"
+
+# fish (~/.config/fish/config.fish)
+sanpedro completions fish | source
+```
 
 ---
 
 ## Quick Start
 
 ```bash
-# 1. Create a workspace (name must match ^[a-z0-9][a-z0-9-]{0,31}$)
+# 1. Create a jail (name must match ^[a-z0-9][a-z0-9-]{0,31}$)
 sanpedro init acme
-# Or bind an existing host directory at /workspace:
-sanpedro init acme --workspace ~/src/acme
+# Or bind a host directory, choose passt networking, and set resources upfront:
+sanpedro init corp --workspace ~/src/corp --net passt --cpus 6 --ram 12288
 
-# 2. Boot and enter the VM (shell/exec/chrome/term/opencode also auto-start)
-sanpedro start acme
-sanpedro shell acme                  # opens zsh with Oh My Zsh + Starship
+# 2. Enter the jail (omitting a subcommand defaults to an interactive shell and auto-starts the VM)
+sanpedro acme                        # opens zsh with Oh My Zsh + Starship
+sanpedro acme -- uname -a            # shorthand for one-off `exec`
 
 # 3. Launch native Wayland GUI apps
-sanpedro chrome acme https://example.com
-sanpedro term acme                   # Ghostty terminal (alias: `sanpedro ghostty acme`)
-sanpedro term acme -- btop
+sanpedro acme chrome https://example.com
+sanpedro acme term                   # Ghostty terminal (alias: `sanpedro acme ghostty`)
+sanpedro acme term -- btop
 
-# 4. Auto-launch Chromium (or Ghostty) whenever the VM boots
-sanpedro autostart acme enable chromium
-sanpedro autostart acme list
+# 4. Auto-launch Chromium (or Ghostty) whenever the jail boots
+sanpedro acme autostart enable chromium
+sanpedro acme autostart list
 
 # 5. Optional: add host app-launcher entries (~/.local/share/applications/)
-sanpedro desktop acme install
+sanpedro acme desktop install
 
-# 6. Start & pair OpenCode (mapped to the project's dedicated port on 0.0.0.0)
-sanpedro opencode acme start
-sanpedro opencode acme pair
-sanpedro opencode acme pair --url http://<host-lan-ip>:4101
+# 6. Start & pair OpenCode (bound to 0.0.0.0:<port> under TSI, or 127.0.0.1:<port> by default under passt)
+sanpedro acme opencode start
+sanpedro acme opencode pair
+
+# 7. Inspect logs, edit config, or check health
+sanpedro acme logs --list
+sanpedro acme logs console -f
+sanpedro acme edit
 ```
 
 ---
 
 ## CLI Reference
 
+### Global Commands
+
 | Command | Description |
 | --- | --- |
+| `sanpedro doctor [--json]` | Verify host prerequisites (KVM, libkrun, userns, btrfs, kernel, rootfs, Wayland, YubiKey) |
 | `sanpedro image build` | Build/rebuild the base Arch rootfs (`~/.local/share/sanpedro/rootfs/base`) |
-| `sanpedro kernel build` | Build the custom UHID/HIDRAW kernel (`~/.local/share/sanpedro/kernel/vmlinux`) |
-| `sanpedro init <name> [--workspace DIR]` | Create a new isolated project workspace |
-| `sanpedro list` | List projects, state, backends, and OpenCode ports |
-| `sanpedro status [name]` | Detailed status for one or all projects |
-| `sanpedro start <name> [--foreground]` | Boot a project microVM (detached by default) |
-| `sanpedro stop <name> [--force]` | Gracefully shut down (or terminate) a running VM |
-| `sanpedro shell <name>` | Interactive PTY zsh shell in `/workspace` |
-| `sanpedro exec <name> [--cwd DIR] -- <cmd>...` | Run a command inside the VM |
-| `sanpedro chrome <name> [url]` | Launch isolated Chromium on Wayland (`--class=sanpedro-<name>`) |
-| `sanpedro term <name> [-- <cmd>...]` | Launch Ghostty on Wayland (alias: `ghostty`) |
-| `sanpedro opencode-desktop <name> [-- <args>...]` | Launch OpenCode Desktop on Wayland (also `sanpedro opencode <name> desktop`) |
-| `sanpedro autostart <name> list` | List guest XDG `.desktop` autostart entries |
-| `sanpedro autostart <name> enable <chromium\|ghostty\|opencode-desktop\|path.desktop> [args...]` | Enable guest boot autostart entry |
-| `sanpedro autostart <name> disable <target>` | Disable guest boot autostart entry |
-| `sanpedro desktop <name> install \| remove` | Manage host `~/.local/share/applications/sanpedro-<name>-*.desktop` |
-| `sanpedro opencode <name>` | Run interactive `opencode` in `/workspace` |
-| `sanpedro opencode <name> start \| stop \| status \| logs [--lines N]` | Manage supervised `opencode serve --service` |
-| `sanpedro opencode <name> attach` | Attach host `opencode --server` using project password |
-| `sanpedro opencode <name> desktop [args...]` | Launch OpenCode Desktop on Wayland |
-| `sanpedro opencode <name> pair [--url URL] [--remote] [--yes]` | Print one-time pairing link & QR code |
-| `sanpedro claude <name> [args...]` | Run `claude` in `/workspace` |
-| `sanpedro agy <name> [args...]` | Run `agy` (Antigravity CLI) in `/workspace` |
-| `sanpedro gh <name> [args...]` | Run `gh` (GitHub CLI) in `/workspace` |
-| `sanpedro upgrade <name>` | Refresh `rootfs/` from `base/` (keeps `rootfs.prev`, `home/`, `workspace/`) |
+| `sanpedro kernel build` | Build the custom UHID + WireGuard/nftables kernel (`~/.local/share/sanpedro/kernel/vmlinux`) |
+| `sanpedro init <name> [--workspace DIR] [--net MODE] [--display MODE] [--cpus N] [--ram MIB] [--mount H:G[:ro\|rw]]` | Create a new microVM jail (alias: `new`) |
+| `sanpedro ls [--json]` | List jails, running state, backends, and OpenCode ports (alias: `list`) |
+| `sanpedro status [--json]` | Detailed status for all jails |
 | `sanpedro gc [--dry-run] [--no-podman]` | Remove stale `rootfs.prev` / staging trees and prune dangling Podman images |
-| `sanpedro rm <name> [--yes]` | Delete a project after confirmation |
+| `sanpedro completions <zsh\|bash\|fish>` | Print dynamic shell completion setup script |
+
+### Jail Commands (`sanpedro <jail> [action]`)
+
+| Command | Description |
+| --- | --- |
+| `sanpedro <jail>` | Interactive PTY zsh shell in `/workspace` (shorthand for `shell`; auto-starts VM) |
+| `sanpedro <jail> -- <cmd>...` | Run a one-off command inside `/workspace` (shorthand for `exec`) |
+| `sanpedro <jail> shell` | Interactive PTY zsh shell in `/workspace` |
+| `sanpedro <jail> exec [-t\|--tty] [--cwd DIR] -- <cmd>...` | Run a command inside the jail |
+| `sanpedro <jail> start [--foreground]` | Boot a jail (detached by default) |
+| `sanpedro <jail> stop [--force]` | Gracefully shut down (or force-terminate) a running jail |
+| `sanpedro <jail> restart [--force]` | Stop (if running) and start a jail |
+| `sanpedro <jail> status [--json]` | Detailed status, uptime, services, and active jobs |
+| `sanpedro <jail> logs [stream] [-n N] [-f] [--list]` | View or follow host/guest logs (`console`, `supervisor`, `passt`, `waypipe`, `display`, `dbus`, `pipewire`, `opencode`, `chromium`, ...) |
+| `sanpedro <jail> chrome [url]` | Launch isolated Chromium on Wayland (`--class=sanpedro-<jail>`) |
+| `sanpedro <jail> term [-- <cmd>...]` | Launch Ghostty on Wayland (alias: `ghostty`) |
+| `sanpedro <jail> autostart list \| enable <target> \| disable <target>` | Manage guest XDG `.desktop` autostart entries |
+| `sanpedro <jail> desktop install \| remove` | Manage host `~/.local/share/applications/sanpedro-<jail>-*.desktop` |
+| `sanpedro <jail> opencode` | Run interactive `opencode` in `/workspace` |
+| `sanpedro <jail> opencode start \| stop \| status \| logs [--lines N]` | Manage supervised `opencode serve --service` |
+| `sanpedro <jail> opencode attach` | Attach host `opencode --server` using jail password |
+| `sanpedro <jail> opencode desktop [args...]` | Launch OpenCode Desktop on Wayland |
+| `sanpedro <jail> opencode pair [--url URL] [--remote] [--yes]` | Print one-time pairing link & QR code |
+| `sanpedro <jail> claude [args...]` | Run `claude` in `/workspace` |
+| `sanpedro <jail> agy [args...]` | Run `agy` (Antigravity CLI) in `/workspace` |
+| `sanpedro <jail> gh [args...]` | Run `gh` (GitHub CLI) in `/workspace` |
+| `sanpedro <jail> edit` | Open `project.toml` in `$VISUAL`/`$EDITOR` and validate on save |
+| `sanpedro <jail> upgrade` | Refresh `rootfs/` from `base/` (keeps `rootfs.prev`, `home/`, `workspace/`) |
+| `sanpedro <jail> rollback` | Swap `rootfs.prev` back to `rootfs/` |
+| `sanpedro <jail> rm [--yes]` | Delete a jail after confirmation (preserves external `workspace_path`) |
 
 ---
 
 ## Configuration
+
+Unknown TOML keys are rejected (`deny_unknown_fields`) so typos like `ram_mb` surface immediately instead of silently falling back to defaults.
 
 ### Global (`~/.config/sanpedro/config.toml`, optional)
 
@@ -231,7 +277,7 @@ opencode_port_base = 4101
 # ro = true
 ```
 
-### Per-Project (`~/.local/share/sanpedro/projects/<name>/project.toml`)
+### Per-Jail (`~/.local/share/sanpedro/projects/<name>/project.toml`)
 
 ```toml
 name = "acme"
@@ -245,7 +291,7 @@ workspace_path = ""         # empty = managed projects/<name>/workspace
 
 [opencode]
 autostart = false
-port = 4101                 # auto-allocated, unique per project
+port = 4101                 # auto-allocated, unique per jail
 password = "<32-hex>"       # HTTP Basic auth & service.json password
 
 [window]
@@ -256,13 +302,28 @@ title_prefix = "[acme] "
 fido2 = true                # falls back gracefully if vmlinux is missing
 allowed_rp_ids = []         # empty = allow all; e.g. ["github.com"]
 
+[network]                   # optional passt networking overrides
+# ipv4_addr = "10.0.2.15/24"
+# ipv4_gateway = "10.0.2.2"
+# ipv6 = true
+# mtu = 1500
+# dns = ["1.1.1.1"]
+# tcp_forwards = ["127.0.0.1/4101:4101"]
+# udp_forwards = []
+
 [env]
 # EDITOR = "nvim"
+
+# Per-jail extra mounts (prefer ro = true)
+# [[mounts]]
+# host = "~/docs/spec.md"
+# guest = "/home/sanpedro/spec.md"
+# ro = true
 ```
 
 ### Security & Isolation Guardrails
 
-San Pedro refuses to mount these host directories wholesale (even read-only) in `[[mounts]]`:
+San Pedro refuses to mount these host directories wholesale (even read-only) in `[[mounts]]` or `workspace_path`:
 - `~` (host home directory)
 - `~/.claude`
 - `~/.config/opencode`
@@ -271,55 +332,46 @@ San Pedro refuses to mount these host directories wholesale (even read-only) in 
 - `~/.config/gh`
 - `~/.config/chromium`
 
-Config files and lock/socket files (`project.toml`, `fido.sock`, `fido2.lock`, seeded `opencode.json` and `service.json`) are created with `0600` permissions.
+Sensitive files (`project.toml`, `fido.sock`, `fido2.lock`, `waypipe.sock`, `passt.sock`, seeded `opencode.json` and `service.json`) use `0600` permissions inside `0700` runtime directories. The FIDO2 broker enforces a strict CTAPHID/CTAP2 allowlist (blocking legacy CTAP1/U2F, `LOCK`, `authenticatorReset`, `setPIN`/`changePIN`, `CredentialManagement`, and duplicate CBOR map keys).
 
 ---
 
 ## Bundled Guest Environment
 
-- **Shell & prompt:** `zsh` (default login shell), Oh My Zsh (`/usr/share/oh-my-zsh`), `zsh-autosuggestions`, `zsh-syntax-highlighting`, `zsh-completions`, `starship` (seeded `~/.config/starship.toml` showing the `sanpedro-<project>` hostname), cleaned-up `~/.zshrc`
-- **GUI:** `chromium` (seeded `~/.config/chromium-flags.conf`), `ghostty`, `sommelier`, `waypipe`, `xorg-xwayland`, `mesa`, `vulkan-radeon`, `pipewire`, `noto-fonts`, `noto-fonts-emoji`, `wl-clipboard`
-- **AI & GitHub:** `opencode` (default config enables `@anthonyhaussman/opencode-agy-auth` and `/usr/local/bin/browse mcp`; edit `rootfs/opencode-default.json` to customize), `opencode-desktop`, `claude-code`, `antigravity-cli`, `github-cli`, `browse` (MCP server at `/usr/local/bin/browse`)
+- **Shell & prompt:** `zsh` (default login shell), Oh My Zsh (`/usr/share/oh-my-zsh`), `zsh-autosuggestions`, `zsh-syntax-highlighting`, `zsh-completions`, `starship` (seeded `~/.config/starship.toml` showing the `sanpedro-<jail>` hostname), cleaned-up `~/.zshrc`
+- **GUI & audio:** `chromium` (seeded `~/.config/chromium-flags.conf`), `ghostty`, `sommelier`, `waypipe`, `xorg-xwayland`, `mesa`, `vulkan-radeon`, `pipewire`, `pipewire-pulse`, `pipewire-alsa`, `wireplumber`, `dbus`, `noto-fonts`, `noto-fonts-emoji`, `wl-clipboard`
+- **Networking & VPN:** `iproute2`, `wireguard-tools`, `openresolv`, `nftables`, `sudo`
+- **AI & GitHub:** `opencode` (default config enables `@anthonyhaussman/opencode-agy-auth` and `/usr/local/bin/browse mcp`; edit `rootfs/opencode-default.json` to customize), `opencode-desktop`, `claude-code`, `antigravity-cli`, `github-cli`, `browse` (installed when host Omarchy keyrings are present; optional on non-Omarchy hosts)
 - **CLI utilities:** `eza` (+ `/usr/local/bin/exa` symlink), `bat`, `batdoc` (`v1.8.1`), `fzf`, `ripgrep`, `fd`, `jq`, `curl`, `git`, `tmux`, `openssh`, `libfido2` (`fido2-token`), `procps-ng` (`top`), `htop`, `btop`, `less`, `tree`, `lsof`, `strace`, `unzip`, `zip`, `vi`, `vim`
 - **Toolchains:** `python`, `python-pip`, `uv`, `rust` (`rustc`, `cargo`, `rustfmt`, `clippy`), `rust-analyzer`, `llvm`, `clang`, `lld`, `gcc`, `pkgconf`, `make`, `cmake`
 
 ---
 
-## Notes & Gotchas for Future Agents
+## Notes & Gotchas
 
-1. **OpenCode `service.json` & `--service` mode:**
-   - OpenCode v2's `opencode pair` does not accept `--server`; it reads `~/.config/opencode/service.json` and connects to `opencode serve --service`.
-   - `opencode serve --service` **ignores `OPENCODE_SERVER_PASSWORD`** and generates a random password unless `password` is already present in `service.json`. San Pedro's `sync_opencode_service_config` writes `port`, `password`, and default `hostname = "0.0.0.0"` via `AgentClient::exec_quiet` with env vars (never in `argv`).
-   - Without an explicit `port` in `service.json`, guest OpenCode defaults to `49374` and collides with the host's OpenCode service over `libkrun` TSI.
-   - Inside the guest, TSI reports dummy IP `203.0.113.1`. On the host, use `http://127.0.0.1:<port>`; from other devices, pass `--url http://<host-ip>:<port>`.
-2. **TSI networking:**
-   - `libkrun` TSI proxies TCP sockets directly on the host — a guest listening on `0.0.0.0:4101` appears in host `ss -tlnp` as `libkrun VM` on `0.0.0.0:4101` (and may not appear in guest `/proc/net/tcp`).
-   - Guest `/etc/resolv.conf` uses `options use-vc` under TSI so DNS uses TCP.
-3. **Never edit `rootfs/build.sh` while it is executing:** bash reads scripts incrementally by byte offset and will fail with a syntax error after `podman build` completes.
-4. **Never clobber guest home configs:** boot seeders in `crates/sanpedro-agent/src/boot.rs` preserve existing `opencode.json`/`opencode.jsonc`, `.zshrc`, `.oh-my-zsh`, `starship.toml`, `chromium-flags.conf`, explicit `service.json` hostnames/passwords, symlinks, and invalid JSON.
-5. **Custom kernel fetching:** `kernel/build.sh` uses shallow `git clone --depth 1` + `git archive` (cached in `~/.cache/sanpedro/kernel/`) because `codeload.github.com` throttles anonymous tarballs.
-6. **XDG `.desktop` autostart:** `crates/sanpedro-agent/src/autostart.rs` parses `[Desktop Entry]` directly (no shell) and launches via `handle_launch_gui`. `Terminal=true`, `Hidden=true`, and `X-GNOME-Autostart-enabled=false` entries are skipped.
-7. **Secrets in `sanpedro-boot.json`:** `sanpedro-boot.json` is overlay-mounted `0444`; do not put secrets like `opencode.password` in `BootConfig` — pass them over vsock `5000` instead.
-8. **Shared YubiKey FIDO2:** requires `CONFIG_HID=y`, `CONFIG_HID_GENERIC=y`, `CONFIG_HIDRAW=y`, `CONFIG_UHID=y` (provided by `sanpedro kernel build`). Host broker dynamically discovers `/dev/hidraw*` with usage page `0xF1D0`, validates CBOR `rp.id`/`rpId` against `allowed_rp_ids` (`0x27` denial), skips `notify-send` on silent `options.up = false` probes, and serializes transactions across VMs via `fido2.lock`.
-9. **Graceful stop timeout:** running VMs occasionally hit the 8s graceful stop timeout (likely waiting on guest child cleanup / open sessions); `sanpedro stop <name> --force` terminates the VM process group cleanly while `vm.lock` is held.
-10. **Overlay file mount limit:** single-file overlay mounts (`krun_fs_add_overlay_file`) are capped at 16 MiB (`MAX_OVERLAY_FILE_BYTES` in `crates/sanpedro/src/preflight.rs`) and must be regular files (no FIFOs, sockets, or devices). They apply only to read-only files outside `shared_dir`. Place larger read-only files or directories in `shared_dir`, or mount them as a read-only `virtiofs` directory.
-11. **Guest agent (`sanpedro-agent`) TCB scope:** growth for v1 keeps boot simple and small with one privileged process. That process handles subreaping, session D-Bus, the display bridge, FIDO2 UHID, XDG autostart, service supervision, guest networking, and audio setup. It is therefore a large trusted component inside the guest; future hardening can split privileged boot/network setup from unprivileged per-session helpers (display, audio, autostart).
-12. **Cross-domain display environment isolation:** formerly `display.rs` mutated the host process environment (`DISPLAY`, `PIPEWIRE_RUNTIME_DIR`, `PIPEWIRE_REMOTE`) before starting `libkrun`. With the `__vm-krun` user-namespace child split, those overrides apply only to the child `Command` environment, so a host supervisor process never mutates its own environment — safe for concurrent VMs in one process.
+1. **OpenCode `service.json` & pairing:**
+   - Under `net = "tsi"`, `sanpedro <jail> opencode pair` auto-detects the host LAN IP (pass `--url http://127.0.0.1:<port>` for local-only). Under `net = "passt"`, default TCP forwards bind loopback only (`127.0.0.1:<port>`), so `pair` defaults to `127.0.0.1` unless a non-loopback `tcp_forwards` rule is configured.
+   - `sync_opencode_service_config` updates `port` and `password` in `~/.config/opencode/service.json` via env vars (never in `argv`) when starting/attaching/pairing OpenCode.
+2. **Custom kernel loading:** `kernel/vmlinux` is automatically loaded whenever `yubikey.fido2 = true` **or** `net = "passt"` (since WireGuard/nftables/policy-routing live in the custom kernel). Without it, San Pedro falls back to `libkrunfw5` for TSI-only VMs with FIDO2 disabled.
+3. **Never clobber guest home configs:** boot seeders in `crates/sanpedro-agent/src/boot.rs` preserve existing `opencode.json`/`opencode.jsonc`, `.zshrc`, `.oh-my-zsh`, `starship.toml`, `chromium-flags.conf`, symlinks, and invalid JSON.
+4. **Secrets in `sanpedro-boot.json`:** `sanpedro-boot.json` is overlay-mounted `0444`; never place secrets like `opencode.password` in `BootConfig` — send them over vsock `5000` instead.
+5. **Graceful stop timeout:** if a jail hits the 8s graceful stop timeout, `sanpedro <jail> stop --force` verifies the PID matches `sanpedro` and terminates the VM process group cleanly while `vm.lock` is held.
+6. **Overlay file mount limit:** single-file overlay mounts (`krun_fs_add_overlay_file`) are capped at 16 MiB (`MAX_OVERLAY_FILE_BYTES`) and must be regular read-only files outside `shared_dir`.
 
 ---
 
 ## Testing & Troubleshooting
 
 ```bash
-cargo clippy --workspace --all-targets --offline -- -D warnings
-cargo test --workspace --offline
-./tests/e2e_smoke.sh                  # full multi-VM smoke test (requires base image)
+cargo clippy --workspace --all-targets -- -D warnings
+cargo test --workspace
+SANPEDRO_SMOKE_SKIP_BUILD=1 ./tests/e2e_smoke.sh   # multi-VM smoke test (uses existing base image)
+./tests/e2e_smoke.sh                                # rebuilds base image first, then runs smoke tests
 ```
 
-Useful logs:
-- Host / guest boot console: `~/.local/share/sanpedro/projects/<name>/run/console.log`
-- Display bridge: `sanpedro exec <name> -- cat /home/sanpedro/.local/state/sanpedro/display.log`
-- OpenCode server: `sanpedro opencode <name> logs`
-- GUI & autostart logs: `sanpedro exec <name> -- ls /home/sanpedro/.local/state/sanpedro/` (`chromium.log`, `ghostty.log`, `autostart-*.log`, `dbus.log`)
-- Verify YubiKey inside guest: `sanpedro exec <name> -- fido2-token -L`
-- Verify host TSI port binding: `ss -tlnp | grep -E '410[0-9]|krun'`
+Useful commands:
+- Host readiness check: `sanpedro doctor`
+- List all logs for a jail: `sanpedro <jail> logs --list`
+- Follow boot console / display / OpenCode logs: `sanpedro <jail> logs console -f` / `display` / `opencode`
+- Verify YubiKey inside guest: `sanpedro <jail> -- fido2-token -L`
+- Verify host TSI/passt port binding: `ss -tlnp | grep -E '410[0-9]|krun|passt'`

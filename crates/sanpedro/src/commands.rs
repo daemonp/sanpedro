@@ -4,11 +4,14 @@ use crate::cli::{
 };
 use crate::client::{AgentClient, is_stdin_tty, is_stdout_tty};
 use crate::completions::{complete_words, completion_script, format_candidates};
-use crate::config::{GlobalConfig, MountSpec, default_config_path, load_global_config};
+use crate::config::{
+    GlobalConfig, MountSpec, default_config_path, load_global_config, load_project_config,
+};
+use crate::doctor::{print_doctor_report, run_doctor};
 use crate::lock::{is_vm_locked, read_pid};
 use crate::store::{
-    InitOptions, ProjectPaths, gc_storage, init_project_with_options, list_projects, load_project,
-    remove_project, upgrade_project,
+    InitOptions, ProjectPaths, gc_storage, init_project_with_options, is_rootfs_outdated,
+    list_projects, load_project, remove_project, rollback_project, upgrade_project,
 };
 use crate::vm::{
     ensure_running, run_krun_in_userns, run_vm_in_process, start_opencode_service, start_vm,
@@ -99,29 +102,89 @@ fn run_interactive_tool(
     }
 }
 
-fn print_project_status(
+#[derive(Debug, serde::Serialize)]
+struct ListEntryJson {
+    name: String,
+    state: &'static str,
+    net: &'static str,
+    display: &'static str,
+    opencode_port: u16,
+    workspace: String,
+    rootfs_outdated: bool,
+}
+
+#[derive(Debug, serde::Serialize)]
+struct ServiceStatusJson {
+    name: String,
+    running: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pid: Option<u32>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    port: Option<u16>,
+}
+
+#[derive(Debug, serde::Serialize)]
+struct JobStatusJson {
+    pid: u32,
+    command: String,
+}
+
+#[derive(Debug, serde::Serialize)]
+struct ProjectStatusJson {
+    name: String,
+    state: &'static str,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    host_pid: Option<u32>,
+    cpus: u8,
+    ram_mib: u32,
+    net: &'static str,
+    display: &'static str,
+    workspace: String,
+    opencode_port: u16,
+    opencode_autostart: bool,
+    yubikey_fido2: bool,
+    rootfs_outdated: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    uptime_secs: Option<u64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    display_backend: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    display_ready: Option<bool>,
+    services: Vec<ServiceStatusJson>,
+    active_jobs: Vec<JobStatusJson>,
+}
+
+fn collect_project_status(
+    global: &GlobalConfig,
     proj: &crate::config::ProjectConfig,
     paths: &ProjectPaths,
     policy: Option<SessionConnect>,
-) -> Result<()> {
+) -> Result<ProjectStatusJson> {
     let running = is_vm_locked(&paths.vm_lock);
-    println!("Project:   {}", proj.name);
-    println!("State:     {}", if running { "running" } else { "stopped" });
-    if running && let Some(pid) = read_pid(&paths.vm_pid) {
-        println!("Host PID:  {pid}");
-    }
-    println!("Resources: {} vCPUs, {} MiB RAM", proj.cpus, proj.ram_mib);
-    println!(
-        "Backends:  net={}, display={}",
-        proj.net.as_str(),
-        proj.display.as_str()
-    );
-    println!("Workspace: {}", paths.workspace.display());
-    println!(
-        "OpenCode:  port {} (autostart={})",
-        proj.opencode.port, proj.opencode.autostart
-    );
-    println!("YubiKey:   fido2={}", proj.yubikey.fido2);
+    let host_pid = if running {
+        read_pid(&paths.vm_pid)
+    } else {
+        None
+    };
+    let mut out = ProjectStatusJson {
+        name: proj.name.clone(),
+        state: if running { "running" } else { "stopped" },
+        host_pid,
+        cpus: proj.cpus,
+        ram_mib: proj.ram_mib,
+        net: proj.net.as_str(),
+        display: proj.display.as_str(),
+        workspace: paths.workspace.display().to_string(),
+        opencode_port: proj.opencode.port,
+        opencode_autostart: proj.opencode.autostart,
+        yubikey_fido2: proj.yubikey.fido2,
+        rootfs_outdated: is_rootfs_outdated(global, paths),
+        uptime_secs: None,
+        display_backend: None,
+        display_ready: None,
+        services: Vec::new(),
+        active_jobs: Vec::new(),
+    };
 
     if running {
         let policy = expect_policy(policy)?;
@@ -134,26 +197,85 @@ fn print_project_status(
                 display_ready,
             }) = client.status()
         {
-            println!("Uptime:    {uptime_secs}s");
-            println!("Display:   {display_backend} (ready={display_ready})");
-            if services.is_empty() {
-                println!("Services:  none");
-            } else {
-                for service in services {
-                    println!(
-                        "Service:   {} running={} pid={:?} port={:?}",
-                        service.name, service.running, service.pid, service.port
-                    );
-                }
-            }
-            if !active_jobs.is_empty() {
-                for job in active_jobs {
-                    println!("Job:       pid={} cmd={}", job.pid, job.command);
-                }
-            }
+            out.uptime_secs = Some(uptime_secs);
+            out.display_backend = Some(display_backend);
+            out.display_ready = Some(display_ready);
+            out.services = services
+                .into_iter()
+                .map(|s| ServiceStatusJson {
+                    name: s.name,
+                    running: s.running,
+                    pid: s.pid,
+                    port: s.port,
+                })
+                .collect();
+            out.active_jobs = active_jobs
+                .into_iter()
+                .map(|j| JobStatusJson {
+                    pid: j.pid,
+                    command: j.command,
+                })
+                .collect();
         }
     }
-    Ok(())
+    Ok(out)
+}
+
+fn format_service_line(s: &ServiceStatusJson) -> String {
+    let state = if s.running { "running" } else { "stopped" };
+    let mut details = Vec::new();
+    if let Some(pid) = s.pid {
+        details.push(format!("pid {pid}"));
+    }
+    if let Some(port) = s.port {
+        details.push(format!("port {port}"));
+    }
+    if details.is_empty() {
+        format!("{} ({state})", s.name)
+    } else {
+        format!("{} ({state}, {})", s.name, details.join(", "))
+    }
+}
+
+fn print_project_status_human(st: &ProjectStatusJson) {
+    println!("Jail:      {}", st.name);
+    println!("State:     {}", st.state);
+    if let Some(pid) = st.host_pid {
+        println!("Host PID:  {pid}");
+    }
+    println!("Resources: {} vCPUs, {} MiB RAM", st.cpus, st.ram_mib);
+    println!("Backends:  net={}, display={}", st.net, st.display);
+    println!("Workspace: {}", st.workspace);
+    if st.rootfs_outdated {
+        println!(
+            "Rootfs:    outdated (run `sanpedro {} upgrade` after stopping)",
+            st.name
+        );
+    }
+    println!(
+        "OpenCode:  port {} (autostart={})",
+        st.opencode_port, st.opencode_autostart
+    );
+    println!("YubiKey:   fido2={}", st.yubikey_fido2);
+
+    if let Some(uptime) = st.uptime_secs {
+        println!("Uptime:    {uptime}s");
+    }
+    if let (Some(backend), Some(ready)) = (&st.display_backend, st.display_ready) {
+        println!("Display:   {backend} (ready={ready})");
+    }
+    if st.state == "running" && st.uptime_secs.is_some() {
+        if st.services.is_empty() {
+            println!("Services:  none");
+        } else {
+            for service in &st.services {
+                println!("Service:   {}", format_service_line(service));
+            }
+        }
+        for job in &st.active_jobs {
+            println!("Job:       pid {} ({})", job.pid, job.command);
+        }
+    }
 }
 
 fn build_image(global: &GlobalConfig, action: ImageCommand) -> Result<i32> {
@@ -253,10 +375,30 @@ fn init(
     Ok(0)
 }
 
-fn list(global: &GlobalConfig) -> Result<i32> {
+fn list(global: &GlobalConfig, json: bool) -> Result<i32> {
     let items = list_projects(global)?;
+    if json {
+        let rows: Vec<ListEntryJson> = items
+            .into_iter()
+            .map(|(proj, paths)| ListEntryJson {
+                state: if is_vm_locked(&paths.vm_lock) {
+                    "running"
+                } else {
+                    "stopped"
+                },
+                net: proj.net.as_str(),
+                display: proj.display.as_str(),
+                opencode_port: proj.opencode.port,
+                rootfs_outdated: is_rootfs_outdated(global, &paths),
+                workspace: paths.workspace.display().to_string(),
+                name: proj.name,
+            })
+            .collect();
+        println!("{}", serde_json::to_string_pretty(&rows)?);
+        return Ok(0);
+    }
     if items.is_empty() {
-        println!("No projects configured. Create one with `sanpedro init <name>`.");
+        println!("No jails configured. Create one with `sanpedro init <name>`.");
         return Ok(0);
     }
     println!(
@@ -269,8 +411,13 @@ fn list(global: &GlobalConfig) -> Result<i32> {
         } else {
             "stopped"
         };
+        let suffix = if is_rootfs_outdated(global, &paths) {
+            " [outdated]"
+        } else {
+            ""
+        };
         println!(
-            "{:<16} {:<9} {:<8} {:<13} {:<9} {}",
+            "{:<16} {:<9} {:<8} {:<13} {:<9} {}{suffix}",
             proj.name,
             state,
             proj.net.as_str(),
@@ -286,23 +433,190 @@ fn status(
     global: &GlobalConfig,
     policy: Option<SessionConnect>,
     name: Option<String>,
+    json: bool,
 ) -> Result<i32> {
     if let Some(name) = name {
         let (proj, paths) = load_project(global, &name)?;
-        print_project_status(&proj, &paths, policy)?;
+        let st = collect_project_status(global, &proj, &paths, policy)?;
+        if json {
+            println!("{}", serde_json::to_string_pretty(&st)?);
+        } else {
+            print_project_status_human(&st);
+        }
     } else {
         let items = list_projects(global)?;
+        if json {
+            let mut all = Vec::with_capacity(items.len());
+            for (proj, paths) in &items {
+                all.push(collect_project_status(global, proj, paths, policy)?);
+            }
+            println!("{}", serde_json::to_string_pretty(&all)?);
+            return Ok(0);
+        }
         if items.is_empty() {
-            println!("No projects configured.");
+            println!("No jails configured.");
             return Ok(0);
         }
         for (i, (proj, paths)) in items.iter().enumerate() {
             if i > 0 {
                 println!("---");
             }
-            print_project_status(proj, paths, policy)?;
+            let st = collect_project_status(global, proj, paths, policy)?;
+            print_project_status_human(&st);
         }
     }
+    Ok(0)
+}
+
+fn doctor(global: &GlobalConfig, json: bool) -> Result<i32> {
+    let report = run_doctor(global);
+    if json {
+        println!("{}", serde_json::to_string_pretty(&report)?);
+    } else {
+        print_doctor_report(&report);
+    }
+    Ok(if report.ok { 0 } else { 1 })
+}
+
+fn resolve_log_path(paths: &ProjectPaths, stream: &str) -> Result<PathBuf> {
+    if stream.is_empty() || stream.contains('/') || stream.contains('\\') || stream.contains("..") {
+        bail!("invalid log stream '{stream}'");
+    }
+    let path = match stream {
+        "console" => paths.console_log.clone(),
+        "supervisor" => paths.run_dir.join("supervisor.log"),
+        "passt" => paths.passt_log.clone(),
+        "waypipe" => paths.run_dir.join("waypipe-host.log"),
+        other => {
+            let filename = if other.ends_with(".log") {
+                other.to_string()
+            } else {
+                format!("{other}.log")
+            };
+            paths.home.join(".local/state/sanpedro").join(filename)
+        }
+    };
+    Ok(path)
+}
+
+fn logs(
+    global: &GlobalConfig,
+    name: &str,
+    stream: &str,
+    lines: usize,
+    follow: bool,
+    list_only: bool,
+) -> Result<i32> {
+    let (_proj, paths) = load_project(global, name)?;
+    if list_only {
+        let mut found: Vec<(String, PathBuf, u64)> = Vec::new();
+        for (label, path) in [
+            ("console", paths.console_log.clone()),
+            ("supervisor", paths.run_dir.join("supervisor.log")),
+            ("passt", paths.passt_log.clone()),
+            ("waypipe", paths.run_dir.join("waypipe-host.log")),
+        ] {
+            if let Ok(meta) = fs::metadata(&path) {
+                found.push((label.to_string(), path, meta.len()));
+            }
+        }
+        let guest_state = paths.home.join(".local/state/sanpedro");
+        if let Ok(entries) = fs::read_dir(&guest_state) {
+            let mut guest_logs: Vec<(String, PathBuf, u64)> = entries
+                .flatten()
+                .filter_map(|e| {
+                    let fname = e.file_name().to_str()?.to_string();
+                    let stem = fname.strip_suffix(".log")?.to_string();
+                    let meta = e.metadata().ok()?;
+                    meta.is_file().then_some((stem, e.path(), meta.len()))
+                })
+                .collect();
+            guest_logs.sort_by(|a, b| a.0.cmp(&b.0));
+            found.extend(guest_logs);
+        }
+        if found.is_empty() {
+            println!("No log files found yet for '{name}'.");
+        } else {
+            for (label, path, size) in found {
+                println!("{label:<18} {:>8} B  {}", size, path.display());
+            }
+        }
+        return Ok(0);
+    }
+
+    let path = resolve_log_path(&paths, stream)?;
+    if !path.is_file() {
+        bail!(
+            "log stream '{stream}' not found at {} (run `sanpedro {name} logs --list` to see available streams)",
+            path.display()
+        );
+    }
+
+    if follow {
+        let status = ProcCommand::new("tail")
+            .args(["-n", &lines.to_string(), "-F"])
+            .arg(&path)
+            .status()
+            .with_context(|| format!("failed to run `tail -F {}`", path.display()))?;
+        return Ok(status.code().unwrap_or(1));
+    }
+
+    let raw = fs::read_to_string(&path)
+        .with_context(|| format!("failed to read log {}", path.display()))?;
+    let all: Vec<&str> = raw.lines().collect();
+    let start = all.len().saturating_sub(lines);
+    for line in &all[start..] {
+        println!("{line}");
+    }
+    Ok(0)
+}
+
+fn edit(global: &GlobalConfig, name: &str) -> Result<i32> {
+    let (_proj, paths) = load_project(global, name)?;
+    let editor = std::env::var("VISUAL")
+        .ok()
+        .filter(|s| !s.is_empty())
+        .or_else(|| std::env::var("EDITOR").ok().filter(|s| !s.is_empty()))
+        .unwrap_or_else(|| "vi".to_string());
+    let mut parts = editor.split_whitespace();
+    let bin = parts.next().unwrap_or("vi");
+    let status = ProcCommand::new(bin)
+        .args(parts)
+        .arg(&paths.config_file)
+        .status()
+        .with_context(|| format!("failed to launch editor '{editor}'"))?;
+    if !status.success() {
+        return Ok(status.code().unwrap_or(1));
+    }
+    let updated = load_project_config(&paths.config_file).with_context(|| {
+        format!(
+            "configuration validation failed after editing {}",
+            paths.config_file.display()
+        )
+    })?;
+    if updated.name != name {
+        bail!(
+            "config `name` changed from '{name}' to '{}'; renaming jails in project.toml is not supported",
+            updated.name
+        );
+    }
+    if is_vm_locked(&paths.vm_lock) {
+        println!(
+            "Validated {}. Note: '{name}' is currently running — run `sanpedro {name} restart` to apply changes.",
+            paths.config_file.display()
+        );
+    } else {
+        println!("Validated {}.", paths.config_file.display());
+    }
+    Ok(0)
+}
+
+fn rollback(global: &GlobalConfig, name: &str) -> Result<i32> {
+    let paths = rollback_project(global, name)?;
+    println!(
+        "Rolled back '{name}' rootfs from previous snapshot (former rootfs kept at {})",
+        paths.rootfs_prev.display()
+    );
     Ok(0)
 }
 
@@ -796,8 +1110,10 @@ fn opencode(
                 running, pid, port, ..
             } = client.service("opencode", ServiceAction::Status)?
             {
+                let state = if running { "running" } else { "stopped" };
+                let pid_str = pid.map_or_else(|| "none".to_string(), |p| p.to_string());
                 println!(
-                    "OpenCode '{}': running={running}, pid={pid:?}, url=http://127.0.0.1:{}",
+                    "OpenCode '{}': {state} (pid={pid_str}, url=http://127.0.0.1:{})",
                     proj.name,
                     port.unwrap_or(proj.opencode.port)
                 );
@@ -987,12 +1303,20 @@ fn gc(global: &GlobalConfig, dry_run: bool, no_podman: bool) -> Result<i32> {
 }
 
 fn remove(global: &GlobalConfig, name: &str, yes: bool) -> Result<i32> {
-    let (_proj, paths) = load_project(global, name)?;
+    let (proj, paths) = load_project(global, name)?;
     if !yes {
-        print!(
-            "This will permanently delete {} (including home/ and workspace/).\nType '{name}' to confirm: ",
-            paths.root.display()
-        );
+        if proj.workspace_path.is_empty() {
+            print!(
+                "This will permanently delete {} (including home/ and workspace/).\nType '{name}' to confirm: ",
+                paths.root.display()
+            );
+        } else {
+            print!(
+                "This will permanently delete {} (including rootfs/ and home/; external workspace {} will be preserved).\nType '{name}' to confirm: ",
+                paths.root.display(),
+                paths.workspace.display()
+            );
+        }
         io::stdout().flush()?;
         let mut input = String::new();
         io::stdin().read_line(&mut input)?;
@@ -1052,8 +1376,18 @@ pub fn dispatch(command: Command) -> Result<i32> {
             ram_mib,
             mounts,
         ),
-        Command::List => list(&global),
-        Command::Status { name } => status(&global, policy, name),
+        Command::List { json } => list(&global, json),
+        Command::Status { name, json } => status(&global, policy, name, json),
+        Command::Doctor { json } => doctor(&global, json),
+        Command::Logs {
+            name,
+            stream,
+            lines,
+            follow,
+            list: list_only,
+        } => logs(&global, &name, &stream, lines, follow, list_only),
+        Command::Edit { name } => edit(&global, &name),
+        Command::Rollback { name } => rollback(&global, &name),
         Command::Start { name, foreground } => start(&global, &name, foreground),
         Command::Stop { name, force } => stop(&global, &name, force),
         Command::Restart { name, force } => restart(&global, &name, force),

@@ -4,6 +4,7 @@ pub mod commands;
 pub mod completions;
 pub mod config;
 pub mod display;
+pub mod doctor;
 pub mod fido;
 pub mod krun_ffi;
 pub mod lock;

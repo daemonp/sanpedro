@@ -193,7 +193,12 @@ podman export "${CID}" \
             | xargs -0 -r btrfs filesystem defragment -czstd -L "${compress_level}" >/dev/null \
             || echo "[sanpedro-build] Warning: btrfs defragment reported skipped files"
     fi
-' bash "${STAGING_DIR}" "${COMPRESS_LEVEL}" "${IS_BTRFS}" "${WITH_OMARCHY_REPO}"
+
+    printf '{"built_at":"%s","git_sha":"%s"}\n' "${5}" "${6}" > "${staging}/.sanpedro-build.json"
+    chmod 0644 "${staging}/.sanpedro-build.json"
+' bash "${STAGING_DIR}" "${COMPRESS_LEVEL}" "${IS_BTRFS}" "${WITH_OMARCHY_REPO}" \
+    "$(date -u +%Y-%m-%dT%H:%M:%SZ)" \
+    "$(git -C "${REPO_ROOT}" rev-parse --short HEAD 2>/dev/null || echo unknown)"
 
 OLD_DIR="${DATA_DIR}/rootfs/.base-old.$$"
 if [[ -e "${BASE_DIR}" || -L "${BASE_DIR}" ]]; then

@@ -23,6 +23,7 @@ const GLOBAL_COMMANDS: &[(&str, &str)] = &[
     ("ls", "List configured jails"),
     ("list", "List configured jails"),
     ("status", "Detailed status for all jails"),
+    ("doctor", "Verify host prerequisites and readiness"),
     ("image", "Manage the base Arch guest rootfs image"),
     ("kernel", "Manage the custom microVM kernel"),
     ("gc", "Reclaim stale rootfs trees and Podman images"),
@@ -36,6 +37,7 @@ const JAIL_COMMANDS: &[(&str, &str)] = &[
     ("stop", "Gracefully shut down the jail"),
     ("restart", "Restart a running jail"),
     ("status", "Show detailed jail status"),
+    ("logs", "View or follow host/guest jail logs"),
     ("chrome", "Launch Chromium as a native Wayland window"),
     ("term", "Launch Ghostty terminal as a native Wayland window"),
     ("ghostty", "Alias for term"),
@@ -45,8 +47,26 @@ const JAIL_COMMANDS: &[(&str, &str)] = &[
     ("gh", "Run GitHub CLI inside /workspace"),
     ("autostart", "Manage guest XDG .desktop autostart entries"),
     ("desktop", "Install or remove host .desktop launchers"),
+    ("edit", "Edit project.toml in $EDITOR and validate"),
     ("upgrade", "Replace rootfs with a fresh base snapshot"),
+    ("rollback", "Restore rootfs.prev back to rootfs"),
     ("rm", "Permanently remove the jail"),
+];
+
+const LOG_STREAMS: &[(&str, &str)] = &[
+    ("console", "Guest kernel & PID 1 console log (host)"),
+    ("supervisor", "Detached VM supervisor log (host)"),
+    ("passt", "passt networking sidecar log (host)"),
+    ("waypipe", "Waypipe host sidecar log (host)"),
+    ("display", "Guest sommelier/waypipe bridge log"),
+    ("dbus", "Guest session D-Bus daemon log"),
+    ("pipewire", "Guest PipeWire audio daemon log"),
+    ("wireplumber", "Guest WirePlumber session manager log"),
+    ("pipewire-pulse", "Guest PipeWire PulseAudio bridge log"),
+    ("opencode", "Guest headless opencode serve log"),
+    ("chromium", "Guest Chromium stdout/stderr log"),
+    ("ghostty", "Guest Ghostty stdout/stderr log"),
+    ("opencode-desktop", "Guest OpenCode Desktop log"),
 ];
 
 const OPENCODE_SUBCOMMANDS: &[(&str, &str)] = &[
@@ -155,9 +175,20 @@ fn complete_flags(words: &[String], cur: &str) -> Vec<Candidate> {
             ("--ram", "RAM in MiB"),
             ("--mount", "Extra mount (HOST:GUEST[:ro|rw])"),
         ],
+        ("ls" | "list" | "status" | "doctor", _, _) => {
+            &[("--json", "Output machine-readable JSON")]
+        }
         ("gc", _, _) => &[
             ("--dry-run", "Show what would be removed without deleting"),
             ("--no-podman", "Skip pruning dangling Podman images"),
+        ],
+        (jail, "status", _) if !is_reserved_jail_name(jail) => {
+            &[("--json", "Output machine-readable JSON")]
+        }
+        (jail, "logs", _) if !is_reserved_jail_name(jail) => &[
+            ("--lines", "Number of trailing lines to show"),
+            ("--follow", "Follow log output as new lines are written"),
+            ("--list", "List available log files for this jail"),
         ],
         (jail, "start", _) if !is_reserved_jail_name(jail) => &[(
             "--foreground",
@@ -271,7 +302,7 @@ pub fn complete_words(global: &GlobalConfig, cword: usize, words: &[String]) -> 
             }
             return Vec::new();
         }
-        "init" | "new" | "ls" | "list" | "status" | "gc" | "help" | "version" => {
+        "init" | "new" | "ls" | "list" | "status" | "doctor" | "gc" | "help" | "version" => {
             return Vec::new();
         }
         _ => {}
@@ -284,6 +315,7 @@ pub fn complete_words(global: &GlobalConfig, cword: usize, words: &[String]) -> 
 
     let second = words.get(2).map(String::as_str).unwrap_or("");
     match (second, cword) {
+        ("logs", 3) => filter_prefix(pairs_to_candidates(LOG_STREAMS), cur),
         ("opencode", 3) => filter_prefix(pairs_to_candidates(OPENCODE_SUBCOMMANDS), cur),
         ("autostart", 3) => filter_prefix(pairs_to_candidates(AUTOSTART_SUBCOMMANDS), cur),
         ("autostart", 4)

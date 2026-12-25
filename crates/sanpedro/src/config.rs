@@ -68,6 +68,7 @@ fn default_true() -> bool {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct MountSpec {
     pub host: String,
     pub guest: String,
@@ -76,6 +77,7 @@ pub struct MountSpec {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct GlobalConfig {
     #[serde(default = "default_data_dir")]
     pub data_dir: String,
@@ -121,6 +123,7 @@ impl GlobalConfig {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct OpenCodeConfig {
     #[serde(default)]
     pub autostart: bool,
@@ -129,6 +132,7 @@ pub struct OpenCodeConfig {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(deny_unknown_fields)]
 pub struct WindowConfig {
     #[serde(default)]
     pub class: String,
@@ -137,6 +141,7 @@ pub struct WindowConfig {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct YubiKeyConfig {
     #[serde(default = "default_true")]
     pub fido2: bool,
@@ -154,6 +159,7 @@ impl Default for YubiKeyConfig {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct NetworkConfig {
     #[serde(default)]
     pub ipv4_addr: Option<String>,
@@ -217,6 +223,7 @@ pub struct ProjectConfig {
 }
 
 #[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
 struct RawProjectConfig {
     name: String,
     #[serde(default = "default_cpus")]
@@ -1650,5 +1657,24 @@ password = "pw"
 tcp_forwards = ["-p /tmp/x"]
 "#;
         assert!(toml::from_str::<ProjectConfig>(raw).is_err());
+    }
+
+    #[test]
+    fn config_rejects_unknown_fields_and_reserved_names() {
+        let typo = r#"
+name = "acme"
+ram_mb = 4096
+[opencode]
+port = 4101
+password = "pw"
+"#;
+        assert!(toml::from_str::<ProjectConfig>(typo).is_err());
+        assert!(toml::from_str::<GlobalConfig>("unknown_key = true\n").is_err());
+        assert!(validate_project_name("doctor").is_err());
+        assert!(validate_project_name("ls").is_err());
+        assert!(validate_project_name("completions").is_err());
+        assert!(validate_workspace_path("~", Path::new("/home/user")).is_err());
+        assert!(validate_workspace_path("~/.ssh", Path::new("/home/user")).is_err());
+        assert!(validate_workspace_path("~/src/acme", Path::new("/home/user")).is_ok());
     }
 }
