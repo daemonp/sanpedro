@@ -16,3 +16,4 @@ pub mod ssh;
 pub mod store;
 pub mod userns;
 pub mod vm;
+pub mod warp;

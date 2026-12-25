@@ -1,6 +1,6 @@
 use crate::cli::{
     AutostartAction, Command, DesktopAction, ImageCommand, KernelCommand, OpenCodeAction,
-    ProxyAction, SessionConnect, ShellKind, SshAction, session_connect,
+    ProxyAction, SessionConnect, ShellKind, SshAction, WarpAction, session_connect,
 };
 use crate::client::{AgentClient, is_stdin_tty, is_stdout_tty};
 use crate::completions::{complete_words, completion_script, format_candidates};
@@ -25,6 +25,10 @@ use crate::store::{
 use crate::vm::{
     ensure_running, run_krun_in_userns, run_vm_in_process, start_opencode_service, start_vm,
     stop_vm, sync_opencode_service_config,
+};
+use crate::warp::{
+    GUEST_WARP_SERVICE, query_warp_cli_status, require_warp_enabled, start_warp_service,
+    warp_cli_argv,
 };
 use anyhow::{Context, Result, bail};
 use sanpedro_proto::boot::{DisplayMode, NetMode};
@@ -157,6 +161,8 @@ struct ProjectStatusJson {
     proxy_bind: String,
     proxy_port: u16,
     notifications_enabled: bool,
+    warp_enabled: bool,
+    warp_autostart: bool,
     yubikey_fido2: bool,
     rootfs_outdated: bool,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -198,6 +204,8 @@ fn collect_project_status(
         proxy_bind: proj.proxy.bind.clone(),
         proxy_port: proj.proxy.port,
         notifications_enabled: proj.notifications.enabled && proj.display != DisplayMode::None,
+        warp_enabled: proj.warp.enabled,
+        warp_autostart: proj.warp.autostart,
         yubikey_fido2: proj.yubikey.fido2,
         rootfs_outdated: is_rootfs_outdated(global, paths),
         uptime_secs: None,
@@ -290,6 +298,9 @@ fn print_project_status_human(st: &ProjectStatusJson) {
             st.proxy_port,
             st.proxy_enabled
         );
+    }
+    if st.warp_enabled {
+        println!("WARP:      enabled (autostart={})", st.warp_autostart);
     }
     println!("YubiKey:   fido2={}", st.yubikey_fido2);
     println!(
@@ -387,6 +398,7 @@ fn init(
     raw_ssh_keys: Vec<String>,
     proxy: bool,
     no_notifications: bool,
+    warp: bool,
 ) -> Result<i32> {
     let mounts: Vec<MountSpec> = raw_mounts
         .iter()
@@ -415,6 +427,7 @@ fn init(
             ssh_authorized_keys,
             proxy_enabled: proxy,
             no_notifications,
+            warp_enabled: warp,
         },
     )?;
     if proj.ssh.enabled {
@@ -435,6 +448,13 @@ fn init(
     if proj.proxy.enabled {
         println!("  Proxy:     {} (enabled)", proxy_display_url(&proj.proxy));
     }
+    if proj.warp.enabled {
+        println!(
+            "  WARP:      enabled (net={}, autostart={})",
+            proj.net.as_str(),
+            proj.warp.autostart
+        );
+    }
     println!();
     println!(
         "Credentials are isolated per jail (never copied from host). Enter or authenticate inside:"
@@ -445,6 +465,10 @@ fn init(
     }
     if proj.proxy.enabled {
         println!("  eval \"$(sanpedro {} proxy env)\"", proj.name);
+    }
+    if proj.warp.enabled {
+        println!("  sanpedro {} warp start", proj.name);
+        println!("  sanpedro {} warp cli registration new <org>", proj.name);
     }
     println!("  sanpedro {} gh auth login", proj.name);
     println!("  sanpedro {} claude", proj.name);
@@ -1461,6 +1485,117 @@ fn proxy(global: &GlobalConfig, name: &str, action: Option<ProxyAction>) -> Resu
     }
 }
 
+fn warp(
+    global: &GlobalConfig,
+    policy: Option<SessionConnect>,
+    name: &str,
+    action: Option<WarpAction>,
+) -> Result<i32> {
+    let (proj, paths) = load_project(global, name)?;
+    match action {
+        None | Some(WarpAction::Status) => {
+            if !is_vm_locked(&paths.vm_lock) {
+                println!(
+                    "WARP '{}' stopped (VM not running, enabled={}, autostart={})",
+                    proj.name, proj.warp.enabled, proj.warp.autostart
+                );
+                return Ok(0);
+            }
+            let mut client = connect_agent(expect_policy(policy)?, &paths.agent_sock)?;
+            let mut warp_running = false;
+            if let ServerMessage::ServiceReply { running, pid, .. } =
+                client.service(GUEST_WARP_SERVICE, ServiceAction::Status)?
+            {
+                warp_running = running;
+                let state = if running { "running" } else { "stopped" };
+                let pid_str = pid.map_or_else(|| "none".to_string(), |p| p.to_string());
+                println!(
+                    "WARP '{}': {state} (pid={pid_str}, enabled={}, autostart={})",
+                    proj.name, proj.warp.enabled, proj.warp.autostart
+                );
+            }
+            drop(client);
+            if warp_running {
+                match query_warp_cli_status(&paths) {
+                    Ok((_code, stdout, stderr)) => {
+                        if !stdout.is_empty() {
+                            print!("{stdout}");
+                        }
+                        if !stderr.is_empty() {
+                            eprint!("{stderr}");
+                        }
+                    }
+                    Err(err) => {
+                        eprintln!("warning: failed to query `warp-cli status`: {err}");
+                    }
+                }
+            }
+            Ok(0)
+        }
+        Some(WarpAction::Start) => {
+            require_warp_enabled(&proj, &paths)?;
+            ensure_running(global, &proj, &paths)?;
+            let pid = start_warp_service(&proj, &paths)?;
+            let pid_str = pid.map_or_else(|| "unknown".to_string(), |p| p.to_string());
+            println!("WARP daemon started for '{}' (pid={pid_str})", proj.name);
+            Ok(0)
+        }
+        Some(WarpAction::Stop) => {
+            if !is_vm_locked(&paths.vm_lock) {
+                println!("VM '{}' is stopped.", proj.name);
+                return Ok(0);
+            }
+            let mut client = connect_agent(expect_policy(policy)?, &paths.agent_sock)?;
+            let _ = client.service(GUEST_WARP_SERVICE, ServiceAction::Stop)?;
+            println!("WARP daemon stopped for '{}'", proj.name);
+            Ok(0)
+        }
+        Some(WarpAction::Logs { lines }) => {
+            if is_vm_locked(&paths.vm_lock) {
+                let mut client = connect_agent(expect_policy(policy)?, &paths.agent_sock)?;
+                if let ServerMessage::ServiceReply {
+                    logs: Some(text), ..
+                } = client.service(
+                    GUEST_WARP_SERVICE,
+                    ServiceAction::Logs { tail_lines: lines },
+                )? {
+                    print!("{text}");
+                }
+                return Ok(0);
+            }
+            let log_path = paths.home.join(".local/state/sanpedro/warp.log");
+            if !log_path.is_file() {
+                return Ok(0);
+            }
+            let raw = fs::read_to_string(&log_path)
+                .with_context(|| format!("failed to read log {}", log_path.display()))?;
+            let all: Vec<&str> = raw.lines().collect();
+            let start = all.len().saturating_sub(lines);
+            for line in &all[start..] {
+                println!("{line}");
+            }
+            Ok(0)
+        }
+        Some(WarpAction::Cli { args }) => {
+            if !proj.warp.enabled {
+                eprintln!(
+                    "warning: Cloudflare WARP is disabled for '{}' (set `[warp] enabled = true` with `net = \"passt\"` in {})",
+                    proj.name,
+                    paths.config_file.display()
+                );
+            }
+            ensure_running(global, &proj, &paths)?;
+            let argv = warp_cli_argv(&args);
+            let client = connect_agent(expect_policy(policy)?, &paths.agent_sock)?;
+            if is_stdin_tty() && is_stdout_tty() {
+                client.exec_pty(argv, Some("/workspace".into()), BTreeMap::new())
+            } else {
+                client.exec_piped(argv, Some("/workspace".into()), BTreeMap::new())
+            }
+        }
+    }
+}
+
 fn ssh(
     global: &GlobalConfig,
     policy: Option<SessionConnect>,
@@ -1681,6 +1816,7 @@ pub fn dispatch(command: Command) -> Result<i32> {
             ssh_keys,
             proxy,
             no_notifications,
+            warp,
         } => init(
             &global,
             &name,
@@ -1694,6 +1830,7 @@ pub fn dispatch(command: Command) -> Result<i32> {
             ssh_keys,
             proxy,
             no_notifications,
+            warp,
         ),
         Command::List { json } => list(&global, json),
         Command::Status { name, json } => status(&global, policy, name, json),
@@ -1728,6 +1865,7 @@ pub fn dispatch(command: Command) -> Result<i32> {
             extra_args,
         } => ssh(&global, policy, &name, action, extra_args),
         Command::Proxy { name, action } => proxy(&global, &name, action),
+        Command::Warp { name, action } => warp(&global, policy, &name, action),
         Command::Claude { name, args } => {
             run_interactive_tool(&global, policy, &name, "claude", args)
         }

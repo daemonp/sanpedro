@@ -36,6 +36,9 @@ sanpedro init corp --net passt --proxy
 
 # Optional: disable guest-to-host desktop notifications (enabled by default for GUI jails)
 sanpedro init quiet --no-notifications
+
+# Optional: enable Cloudflare WARP + SOCKS5 proxy (`--warp` defaults `--net` to `passt`)
+sanpedro init corp --warp --proxy
 ```
 
 This creates `~/.local/share/sanpedro/projects/<name>/`:
@@ -80,6 +83,10 @@ password = ""               # optional RFC 1929 auth password (enforced on host 
 [notifications]
 enabled = true              # forwards guest org.freedesktop.Notifications via vsock:5004 when display != "none"
 
+[warp]
+enabled = false             # opt-in Cloudflare WARP (`warp-svc`); requires `net = "passt"`
+autostart = false           # start `warp-svc` automatically on VM boot (requires `enabled = true`)
+
 [window]
 class = "sanpedro-acme"        # Wayland app-id / Hyprland window class
 title_prefix = "[acme] "
@@ -115,6 +122,12 @@ sanpedro acme ssh config                  # print ~/.ssh/config stanza (for VS C
 sanpedro acme proxy status                # inspect opt-in SOCKS5 proxy (vsock:5003) & listener status
 sanpedro acme proxy url                   # print socks5h://127.0.0.1:<port>
 eval "$(sanpedro acme proxy env)"         # export ALL_PROXY / HTTP_PROXY / HTTPS_PROXY in host shell
+sanpedro acme warp start                  # start guest Cloudflare WARP daemon (`warp-svc`) + system D-Bus
+sanpedro acme warp status                 # show daemon status and `warp-cli status`
+sanpedro acme warp cli registration new <org>  # enroll in Zero Trust org (state persists across upgrade)
+sanpedro acme warp cli connect            # connect WARP tunnel
+sanpedro acme warp logs --lines 100       # print recent `warp-svc` logs
+sanpedro acme warp stop                   # stop guest `warp-svc`
 
 sanpedro acme chrome                      # launch isolated Chromium (Wayland)
 sanpedro acme chrome https://example.com  # open a specific URL
@@ -123,7 +136,9 @@ sanpedro acme term -- btop                # run a command inside Ghostty
 sanpedro acme opencode desktop            # launch OpenCode Desktop
 ```
 
-Bundled guest tools include `top`, `htop`, `btop`, `less`, `tree`, `lsof`, `strace`, `wl-clipboard`, `unzip`, `zip`, `git`, `tmux`, `ripgrep`, `fd`, `jq`, `curl`, `gh`, `fido2-token`, `python`/`uv`, `rust`/`cargo`/`rust-analyzer`, `llvm`/`clang`/`lld`, `opencode`, `claude`, `agy`, and `browse`.
+Bundled guest tools include `top`, `htop`, `btop`, `less`, `tree`, `lsof`, `strace`, `wl-clipboard`, `unzip`, `zip`, `git`, `tmux`, `ripgrep`, `fd`, `jq`, `curl`, `gh`, `fido2-token`, `tailscale`, `cloudflared`, `openconnect`, `openvpn`, `wireguard-tools`, `warp-svc`/`warp-cli`, `python`/`uv`, `rust`/`cargo`/`rust-analyzer`, `llvm`/`clang`/`lld`, `opencode`, `claude`, `agy`, and `browse`.
+
+**WARP + SOCKS5 & Device Posture notes:** Combine `net = "passt"` with `[warp] enabled = true` and `[proxy] enabled = true` (or `sanpedro init corp --warp --proxy`) to share the jail's WARP tunnel with host tools over `vsock:5003` while keeping WARP registration persistent under `/home/sanpedro/.local/state/sanpedro/warp` across `sanpedro <jail> upgrade`. Require WARP, Gateway, OS version, File, Application, and Client Certificate posture checks work natively; `disk_encryption` (checks guest `lsblk` `crypt`) and `serial_number` (reads SMBIOS/DMI tables not exposed by `libkrun`) are not satisfied inside a libkrun microVM.
 
 ## 4. Enable `.desktop` Autostart and Host Launchers
 
@@ -205,4 +220,6 @@ sanpedro acme logs console -f             # follow VM boot / PID 1 console
 sanpedro acme logs display                # sommelier / waypipe display bridge
 sanpedro acme logs notify                 # guest desktop notification forwarder (vsock:5004)
 sanpedro acme logs opencode               # headless opencode serve
+sanpedro acme logs warp                   # Cloudflare WARP daemon (warp-svc)
+sanpedro acme logs system-dbus            # guest system D-Bus daemon
 ```

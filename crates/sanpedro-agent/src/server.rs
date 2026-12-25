@@ -298,6 +298,7 @@ mod tests {
             pipewire: false,
             socks5_proxy: false,
             notifications: false,
+            warp_enabled: false,
             fido2: false,
             opencode_port: None,
             title_prefix: "[test] ".into(),

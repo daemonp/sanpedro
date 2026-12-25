@@ -429,6 +429,7 @@ pub struct InitOptions<'a> {
     pub ssh_authorized_keys: Vec<String>,
     pub proxy_enabled: bool,
     pub no_notifications: bool,
+    pub warp_enabled: bool,
 }
 
 pub fn init_project(
@@ -452,6 +453,9 @@ pub fn init_project_with_options(
     opts: InitOptions<'_>,
 ) -> Result<(ProjectConfig, ProjectPaths)> {
     validate_project_name(name)?;
+    if opts.warp_enabled && opts.net == Some(sanpedro_proto::boot::NetMode::Tsi) {
+        bail!("--warp requires --net passt (cannot combine --warp with --net tsi)");
+    }
     if let Some(cpus) = opts.cpus
         && cpus == 0
     {
@@ -549,11 +553,16 @@ fn finish_init_project(
     let proxy_port =
         allocate_opencode_port(global.proxy_port_base.max(1024), &existing_proxy_ports);
     let password = generate_password()?;
+    let net = match (opts.net, opts.warp_enabled) {
+        (Some(net), _) => net,
+        (None, true) => sanpedro_proto::boot::NetMode::Passt,
+        (None, false) => global.default_net,
+    };
     let proj = ProjectConfig {
         name: name.to_string(),
         cpus: opts.cpus.unwrap_or(global.default_cpus),
         ram_mib: opts.ram_mib.unwrap_or(global.default_ram_mib),
-        net: opts.net.unwrap_or(global.default_net),
+        net,
         display: opts.display.unwrap_or(global.default_display),
         clipboard: true,
         pipewire: true,
@@ -575,6 +584,10 @@ fn finish_init_project(
         },
         notifications: crate::config::NotificationsConfig {
             enabled: !opts.no_notifications,
+        },
+        warp: crate::config::WarpConfig {
+            enabled: opts.warp_enabled,
+            autostart: false,
         },
         window: WindowConfig {
             class: format!("sanpedro-{name}"),
@@ -1116,6 +1129,41 @@ mod tests {
         assert_eq!(p2.proxy.port, 1082);
         let reloaded = load_project_config(&paths2.config_file).unwrap();
         assert_eq!(reloaded.proxy.port, 1082);
+    }
+
+    #[test]
+    fn init_with_warp_defaults_net_to_passt_and_rejects_explicit_tsi() {
+        let tmp = tempdir().unwrap();
+        let global = make_global(tmp.path());
+
+        let (proj, paths) = init_project_with_options(
+            &global,
+            "corp",
+            InitOptions {
+                warp_enabled: true,
+                ..InitOptions::default()
+            },
+        )
+        .unwrap();
+        assert!(proj.warp.enabled);
+        assert!(!proj.warp.autostart);
+        assert_eq!(proj.net, sanpedro_proto::boot::NetMode::Passt);
+        let reloaded = load_project_config(&paths.config_file).unwrap();
+        assert_eq!(reloaded.net, sanpedro_proto::boot::NetMode::Passt);
+        assert!(reloaded.warp.enabled);
+
+        let err = init_project_with_options(
+            &global,
+            "bad-warp",
+            InitOptions {
+                net: Some(sanpedro_proto::boot::NetMode::Tsi),
+                warp_enabled: true,
+                ..InitOptions::default()
+            },
+        )
+        .unwrap_err();
+        assert!(err.to_string().contains("--warp requires --net passt"));
+        assert!(!tmp.path().join("projects/bad-warp").exists());
     }
 
     #[test]

@@ -10,6 +10,9 @@ const CONTROL_RPC_TIMEOUT: Duration = Duration::from_secs(2);
 /// `opencode serve` can take longer than a ping to acknowledge Start.
 const OPENCODE_START_TIMEOUT: Duration = Duration::from_secs(5);
 
+/// Stopping `warp-svc` may take up to 5s on SIGTERM + 2s on SIGKILL.
+const WARP_STOP_TIMEOUT: Duration = Duration::from_secs(10);
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, ValueEnum)]
 pub enum ShellKind {
     Zsh,
@@ -55,8 +58,9 @@ JAIL COMMANDS (target-first):
   sanpedro <JAIL> -- <CMD...>      Run a command inside the jail
   sanpedro <JAIL> <ACTION>         Operate on a specific jail (run `sanpedro <JAIL> --help`)
 
-  Actions: shell, exec, ssh, proxy, start, stop, restart, status, logs, chrome, term (ghostty),
-           opencode, claude, agy, gh, autostart, desktop, edit, upgrade, rollback, rm
+  Actions: shell, exec, ssh, proxy, warp, start, stop, restart, status, logs, chrome,
+           term (ghostty), opencode, claude, agy, gh, autostart, desktop, edit, upgrade,
+           rollback, rm
 
 SHELL COMPLETIONS:
   eval \"$(sanpedro completions zsh)\"     # zsh (dynamic jail-name completion)
@@ -181,6 +185,27 @@ pub enum ProxyAction {
 }
 
 #[derive(Debug, Subcommand)]
+pub enum WarpAction {
+    /// Start the supervised guest Cloudflare WARP daemon (`warp-svc`, auto-starts VM)
+    Start,
+    /// Stop the guest Cloudflare WARP daemon
+    Stop,
+    /// Show WARP daemon status and `warp-cli status` output
+    Status,
+    /// Print recent `warp-svc` logs
+    Logs {
+        #[arg(long, default_value_t = 100)]
+        lines: usize,
+    },
+    /// Run `warp-cli <args...>` inside the jail
+    #[command(disable_help_flag = true)]
+    Cli {
+        #[arg(trailing_var_arg = true, allow_hyphen_values = true)]
+        args: Vec<String>,
+    },
+}
+
+#[derive(Debug, Subcommand)]
 pub enum GlobalCommand {
     /// Manage the base Arch guest rootfs image
     Image {
@@ -226,6 +251,9 @@ pub enum GlobalCommand {
         /// Disable guest-to-host desktop notification forwarding
         #[arg(long)]
         no_notifications: bool,
+        /// Enable opt-in Cloudflare WARP (defaults `--net` to `passt`)
+        #[arg(long)]
+        warp: bool,
     },
     /// List configured jails, running state, backends, and OpenCode port
     #[command(alias = "ls")]
@@ -351,6 +379,11 @@ pub enum JailAction {
         #[command(subcommand)]
         action: Option<ProxyAction>,
     },
+    /// Manage the guest Cloudflare WARP daemon (`warp-svc`) or run `warp-cli`
+    Warp {
+        #[command(subcommand)]
+        action: Option<WarpAction>,
+    },
     /// Open an interactive PTY shell inside /workspace (auto-starts VM)
     Shell,
     /// Execute a command inside the jail (auto-starts VM)
@@ -438,6 +471,7 @@ pub enum Command {
         ssh_keys: Vec<String>,
         proxy: bool,
         no_notifications: bool,
+        warp: bool,
     },
     List {
         json: bool,
@@ -511,6 +545,10 @@ pub enum Command {
     Proxy {
         name: String,
         action: Option<ProxyAction>,
+    },
+    Warp {
+        name: String,
+        action: Option<WarpAction>,
     },
     Claude {
         name: String,
@@ -603,6 +641,7 @@ where
                 ssh_keys,
                 proxy,
                 no_notifications,
+                warp,
             } => Command::Init {
                 name,
                 workspace,
@@ -615,6 +654,7 @@ where
                 ssh_keys,
                 proxy,
                 no_notifications,
+                warp,
             },
             GlobalCommand::List { json } => Command::List { json },
             GlobalCommand::Status { json } => Command::Status { name: None, json },
@@ -732,6 +772,7 @@ where
             extra_args: Vec::new(),
         },
         JailAction::Proxy { action } => Command::Proxy { name: jail, action },
+        JailAction::Warp { action } => Command::Warp { name: jail, action },
         JailAction::Claude { args } => Command::Claude { name: jail, args },
         JailAction::Agy { args } => Command::Agy { name: jail, args },
         JailAction::Gh { args } => Command::Gh { name: jail, args },
@@ -763,6 +804,7 @@ pub fn session_connect(command: &Command) -> Option<SessionConnect> {
         }
         Command::Opencode { action, .. } => Some(opencode_session(action)),
         Command::Ssh { action, .. } => ssh_session(action),
+        Command::Warp { action, .. } => warp_session(action),
         Command::Shell { .. }
         | Command::Exec { .. }
         | Command::Claude { .. }
@@ -809,6 +851,17 @@ fn ssh_session(action: &Option<SshAction>) -> Option<SessionConnect> {
     }
 }
 
+fn warp_session(action: &Option<WarpAction>) -> Option<SessionConnect> {
+    match action {
+        Some(WarpAction::Stop) => Some(SessionConnect::Control(WARP_STOP_TIMEOUT)),
+        Some(WarpAction::Status | WarpAction::Logs { .. }) | None => {
+            Some(SessionConnect::Control(CONTROL_RPC_TIMEOUT))
+        }
+        Some(WarpAction::Start) => None,
+        Some(WarpAction::Cli { .. }) => Some(SessionConnect::Interactive),
+    }
+}
+
 fn opencode_session(action: &Option<OpenCodeAction>) -> SessionConnect {
     match action {
         Some(OpenCodeAction::Start | OpenCodeAction::Attach) => {
@@ -836,6 +889,8 @@ mod tests {
             &["sanpedro", "init", "acme"],
             &["sanpedro", "init", "acme", "--proxy"],
             &["sanpedro", "init", "acme", "--no-notifications"],
+            &["sanpedro", "init", "acme", "--warp"],
+            &["sanpedro", "init", "acme", "--warp", "--proxy"],
             &["sanpedro", "new", "acme", "--workspace", "/tmp/ws"],
             &[
                 "sanpedro",
@@ -873,6 +928,23 @@ mod tests {
             &["sanpedro", "acme", "proxy", "status"],
             &["sanpedro", "acme", "proxy", "url"],
             &["sanpedro", "acme", "proxy", "env"],
+            &["sanpedro", "acme", "warp"],
+            &["sanpedro", "acme", "warp", "status"],
+            &["sanpedro", "acme", "warp", "start"],
+            &["sanpedro", "acme", "warp", "stop"],
+            &["sanpedro", "acme", "warp", "logs", "--lines", "50"],
+            &["sanpedro", "acme", "warp", "cli", "status"],
+            &[
+                "sanpedro",
+                "acme",
+                "warp",
+                "cli",
+                "--accept-tos",
+                "registration",
+                "new",
+                "myorg",
+            ],
+            &["sanpedro", "acme", "warp", "cli", "--help"],
             &["sanpedro", "acme", "logs"],
             &["sanpedro", "acme", "logs", "opencode", "-n", "50", "-f"],
             &["sanpedro", "acme", "logs", "--list"],
@@ -1012,6 +1084,10 @@ mod tests {
             &["sanpedro", "acme", "opencode", "logs"],
             &["sanpedro", "acme", "opencode", "attach"],
             &["sanpedro", "acme", "opencode", "desktop"],
+            &["sanpedro", "acme", "warp"],
+            &["sanpedro", "acme", "warp", "status"],
+            &["sanpedro", "acme", "warp", "stop"],
+            &["sanpedro", "acme", "warp", "logs"],
         ];
         for args in control_cases {
             let cmd = try_parse_cli_from(*args).unwrap();
@@ -1031,6 +1107,7 @@ mod tests {
             &["sanpedro", "acme", "claude", "--version"],
             &["sanpedro", "acme", "agy", "--version"],
             &["sanpedro", "acme", "gh", "auth", "status"],
+            &["sanpedro", "acme", "warp", "cli", "connect"],
         ];
         for args in interactive_cases {
             let cmd = try_parse_cli_from(*args).unwrap();

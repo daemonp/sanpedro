@@ -344,6 +344,7 @@ mod tests {
             },
             proxy: crate::config::ProxyConfig::default(),
             notifications: crate::config::NotificationsConfig::default(),
+            warp: crate::config::WarpConfig::default(),
             window: WindowConfig {
                 class: "sanpedro-acme".into(),
                 title_prefix: "[acme] ".into(),

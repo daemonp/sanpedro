@@ -35,6 +35,7 @@ const JAIL_COMMANDS: &[(&str, &str)] = &[
     ("exec", "Execute a command inside the jail"),
     ("ssh", "Connect via host ssh or manage guest sshd"),
     ("proxy", "Inspect or export the jail's SOCKS5 proxy"),
+    ("warp", "Manage guest Cloudflare WARP daemon and warp-cli"),
     ("start", "Boot the jail (detached by default)"),
     ("stop", "Gracefully shut down the jail"),
     ("restart", "Restart a running jail"),
@@ -63,11 +64,13 @@ const LOG_STREAMS: &[(&str, &str)] = &[
     ("display", "Guest sommelier/waypipe bridge log"),
     ("dbus", "Guest session D-Bus daemon log"),
     ("notify", "Guest desktop notification daemon log"),
+    ("system-dbus", "Guest system D-Bus daemon log"),
     ("pipewire", "Guest PipeWire audio daemon log"),
     ("wireplumber", "Guest WirePlumber session manager log"),
     ("pipewire-pulse", "Guest PipeWire PulseAudio bridge log"),
     ("opencode", "Guest headless opencode serve log"),
     ("sshd", "Guest sshd daemon log"),
+    ("warp", "Guest Cloudflare WARP daemon (warp-svc) log"),
     ("chromium", "Guest Chromium stdout/stderr log"),
     ("ghostty", "Guest Ghostty stdout/stderr log"),
     ("opencode-desktop", "Guest OpenCode Desktop log"),
@@ -127,6 +130,14 @@ const PROXY_SUBCOMMANDS: &[(&str, &str)] = &[
         "env",
         "Print shell export lines for ALL_PROXY/HTTP_PROXY/HTTPS_PROXY",
     ),
+];
+
+const WARP_SUBCOMMANDS: &[(&str, &str)] = &[
+    ("start", "Start the guest Cloudflare WARP daemon (warp-svc)"),
+    ("stop", "Stop the guest Cloudflare WARP daemon"),
+    ("status", "Show WARP daemon and warp-cli connection status"),
+    ("logs", "Print recent warp-svc logs"),
+    ("cli", "Run warp-cli <args...> inside the jail"),
 ];
 
 /// Print the shell hook that delegates tab completion dynamically back to
@@ -214,6 +225,10 @@ fn complete_flags(words: &[String], cur: &str) -> Vec<Candidate> {
                 "--no-notifications",
                 "Disable guest-to-host desktop notification forwarding",
             ),
+            (
+                "--warp",
+                "Enable opt-in Cloudflare WARP (defaults --net to passt)",
+            ),
         ],
         ("ls" | "list" | "status" | "doctor", _, _) => {
             &[("--json", "Output machine-readable JSON")]
@@ -245,7 +260,7 @@ fn complete_flags(words: &[String], cur: &str) -> Vec<Candidate> {
         (jail, "rm", _) if !is_reserved_jail_name(jail) => {
             &[("--yes", "Skip interactive confirmation prompt")]
         }
-        (jail, "opencode", "logs") if !is_reserved_jail_name(jail) => {
+        (jail, "opencode", "logs") | (jail, "warp", "logs") if !is_reserved_jail_name(jail) => {
             &[("--lines", "Number of recent log lines to print")]
         }
         (jail, "opencode", "pair") if !is_reserved_jail_name(jail) => &[
@@ -366,6 +381,7 @@ pub fn complete_words(global: &GlobalConfig, cword: usize, words: &[String]) -> 
         ("desktop", 3) => filter_prefix(pairs_to_candidates(DESKTOP_SUBCOMMANDS), cur),
         ("ssh", 3) => filter_prefix(pairs_to_candidates(SSH_SUBCOMMANDS), cur),
         ("proxy", 3) => filter_prefix(pairs_to_candidates(PROXY_SUBCOMMANDS), cur),
+        ("warp", 3) => filter_prefix(pairs_to_candidates(WARP_SUBCOMMANDS), cur),
         _ => Vec::new(),
     }
 }
@@ -510,6 +526,16 @@ mod tests {
             vec!["--proxy"]
         );
 
+        let words = vec!["sanpedro".into(), "acme".into(), "warp".into(), "".into()];
+        let warp_subs = complete_words(&global, 3, &words);
+        assert_eq!(
+            warp_subs
+                .iter()
+                .map(|c| c.value.as_str())
+                .collect::<Vec<_>>(),
+            vec!["start", "stop", "status", "logs", "cli"]
+        );
+
         let words = vec![
             "sanpedro".into(),
             "init".into(),
@@ -527,6 +553,21 @@ mod tests {
 
         let words = vec![
             "sanpedro".into(),
+            "init".into(),
+            "acme".into(),
+            "--wa".into(),
+        ];
+        let init_warp = complete_words(&global, 3, &words);
+        assert_eq!(
+            init_warp
+                .iter()
+                .map(|c| c.value.as_str())
+                .collect::<Vec<_>>(),
+            vec!["--warp"]
+        );
+
+        let words = vec![
+            "sanpedro".into(),
             "acme".into(),
             "logs".into(),
             "not".into(),
@@ -539,5 +580,10 @@ mod tests {
                 .collect::<Vec<_>>(),
             vec!["notify"]
         );
+
+        let words = vec!["sanpedro".into(), "acme".into(), "logs".into(), "".into()];
+        let log_streams = complete_words(&global, 3, &words);
+        assert!(log_streams.iter().any(|c| c.value == "warp"));
+        assert!(log_streams.iter().any(|c| c.value == "system-dbus"));
     }
 }

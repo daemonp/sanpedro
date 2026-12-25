@@ -57,6 +57,7 @@ RUN OMARCHY_PKGS=""; \
         eza starship bat \
         iproute2 shadow sudo which procps-ng \
         wireguard-tools openresolv nftables \
+        tailscale cloudflared openconnect openvpn libpcap tpm2-tss nss dmidecode \
         htop btop less tree lsof strace unzip zip vi vim && \
     sed -i 's/^#en_US\.UTF-8 UTF-8/en_US.UTF-8 UTF-8/' /etc/locale.gen && \
     locale-gen && \
@@ -71,6 +72,35 @@ RUN curl -fsSL -o /tmp/batdoc.pkg.tar.zst \
     pacman -U --noconfirm /tmp/batdoc.pkg.tar.zst && \
     rm -f /tmp/batdoc.pkg.tar.zst && \
     ln -sf /usr/bin/eza /usr/local/bin/exa
+
+# Install Cloudflare headless WARP (cloudflare-mesh: warp-svc, warp-cli, warp-diag, warp-dex)
+# without webkit2gtk/taskbar bloat, preserving Arch's merged-/usr symlinks.
+# Also add a libpcap.so.0.8 -> libpcap.so.1 compat symlink on Arch for warp-dex.
+RUN set -eu; \
+    tmp="$(mktemp -d /tmp/cloudflare-mesh.XXXXXX)"; \
+    trap 'rm -rf "${tmp}"' EXIT; \
+    curl -fsSL -o "${tmp}/cloudflare-mesh.deb" \
+        https://pkg.cloudflareclient.com/pool/noble/main/c/cloudflare-mesh/cloudflare-mesh_2026.9.3927.0_amd64.deb; \
+    echo "2c4629701f6f21ccf1adf486fde6542d98e6dbf49c97fe4cadb48e2d909cdba7  ${tmp}/cloudflare-mesh.deb" | sha256sum -c -; \
+    bsdtar -C "${tmp}" -xf "${tmp}/cloudflare-mesh.deb"; \
+    mkdir -p "${tmp}/root"; \
+    tar -xf "${tmp}"/data.tar.* -C "${tmp}/root"; \
+    install -m 0755 "${tmp}/root"/bin/warp-* /usr/bin/; \
+    if [ -d "${tmp}/root/lib/systemd/system" ]; then \
+        mkdir -p /usr/lib/systemd/system; \
+        cp -a "${tmp}/root/lib/systemd/system/." /usr/lib/systemd/system/; \
+    fi; \
+    if [ -d "${tmp}/root/usr/share" ]; then \
+        cp -a "${tmp}/root/usr/share/." /usr/share/; \
+    fi; \
+    if [ -d "${tmp}/root/etc" ]; then \
+        cp -a "${tmp}/root/etc/." /etc/; \
+    fi; \
+    if [ ! -e /usr/lib/libpcap.so.0.8 ] && [ -e /usr/lib/libpcap.so.1 ]; then \
+        ln -sfn libpcap.so.1 /usr/lib/libpcap.so.0.8; \
+    fi; \
+    mkdir -p /var/lib/cloudflare-warp /run/dbus; \
+    chmod 0755 /var/lib/cloudflare-warp /run/dbus
 
 # Install Oh My Zsh cleanly into /usr/share/oh-my-zsh (shared across per-jail home mounts).
 RUN git clone --depth 1 https://github.com/ohmyzsh/ohmyzsh.git /usr/share/oh-my-zsh && \

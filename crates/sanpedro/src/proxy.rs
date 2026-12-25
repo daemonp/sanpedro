@@ -473,6 +473,11 @@ mod tests {
 
         guest_thread.join().unwrap();
         drop(guard);
+        // Sibling parallel tests may hold a forked pre-exec FD momentarily until CLOEXEC runs.
+        let deadline = Instant::now() + Duration::from_secs(1);
+        while is_proxy_listening("127.0.0.1", port) && Instant::now() < deadline {
+            thread::sleep(Duration::from_millis(20));
+        }
         assert!(!is_proxy_listening("127.0.0.1", port));
     }
 

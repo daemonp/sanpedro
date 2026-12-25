@@ -161,6 +161,8 @@ podman export "${CID}" \
         usr/bin/top usr/bin/htop usr/bin/btop usr/bin/less usr/bin/tree usr/bin/lsof usr/bin/wl-copy
         usr/bin/vi usr/bin/vim etc/sudoers.d/sanpedro etc/pipewire/pipewire.conf.d/10-virtio-snd.conf
         usr/bin/wg usr/bin/wg-quick usr/bin/resolvconf usr/bin/nft
+        usr/bin/tailscale usr/bin/tailscaled usr/bin/cloudflared usr/bin/openconnect usr/bin/openvpn
+        usr/bin/warp-svc usr/bin/warp-cli
         usr/bin/eza usr/local/bin/exa usr/bin/starship usr/bin/bat usr/bin/batdoc usr/bin/fzf
         usr/share/oh-my-zsh/oh-my-zsh.sh usr/share/sanpedro/zshrc usr/share/sanpedro/starship.toml
         usr/share/sanpedro/chromium-flags.conf usr/share/sanpedro/opencode.json

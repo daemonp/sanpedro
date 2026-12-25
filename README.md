@@ -116,7 +116,8 @@ crates/
         ├── ssh.rs          Opt-in unprivileged guest sshd config, key management & client config
         ├── store.rs        Jail CRUD, btrfs snapshots, port allocation, upgrades & rollback
         ├── userns.rs       Rootless passthrough user namespace (`newuidmap`/`newgidmap`)
-        └── vm.rs           VM launch/stop lifecycle & OpenCode service sync
+        ├── vm.rs           VM launch/stop lifecycle & OpenCode service sync
+        └── warp.rs         Opt-in Cloudflare WARP supervision & `warp-cli` helpers
 rootfs/
 ├── Containerfile           Arch guest image (sommelier, Chromium, Ghostty, WireGuard, toolchains)
 ├── build.sh                Builds musl agent + CLI, podman image, btrfs subvolume + zstd:15
@@ -232,7 +233,7 @@ sanpedro acme edit
 | `sanpedro doctor [--json]` | Verify host prerequisites (KVM, libkrun, userns, btrfs, kernel, rootfs, Wayland, YubiKey) |
 | `sanpedro image build` | Build/rebuild the base Arch rootfs (`~/.local/share/sanpedro/rootfs/base`) |
 | `sanpedro kernel build` | Build the custom UHID + WireGuard/nftables kernel (`~/.local/share/sanpedro/kernel/vmlinux`) |
-| `sanpedro init <name> [--workspace DIR] [--net MODE] [--display MODE] [--cpus N] [--ram MIB] [--mount H:G[:ro\|rw]] [--ssh] [--ssh-key KEY] [--proxy] [--no-notifications]` | Create a new microVM jail (alias: `new`) |
+| `sanpedro init <name> [--workspace DIR] [--net MODE] [--display MODE] [--cpus N] [--ram MIB] [--mount H:G[:ro\|rw]] [--ssh] [--ssh-key KEY] [--proxy] [--warp] [--no-notifications]` | Create a new microVM jail (alias: `new`) |
 | `sanpedro ls [--json]` | List jails, running state, backends, and OpenCode ports (alias: `list`) |
 | `sanpedro status [--json]` | Detailed status for all jails |
 | `sanpedro gc [--dry-run] [--no-podman]` | Remove stale `rootfs.prev` / staging trees and prune dangling Podman images |
@@ -248,11 +249,12 @@ sanpedro acme edit
 | `sanpedro <jail> exec [-t\|--tty] [--cwd DIR] -- <cmd>...` | Run a command inside the jail |
 | `sanpedro <jail> ssh [start\|stop\|status\|logs\|config\|key-add\|key-list\|key-rm]` | Connect via host `ssh` (or manage opt-in pubkey-only guest `sshd`) |
 | `sanpedro <jail> proxy [status\|url\|env]` | Print `socks5h://` URL, export shell proxy env vars, or check host proxy listener status |
+| `sanpedro <jail> warp [status\|start\|stop\|logs\|cli <args...>]` | Manage the supervised guest Cloudflare WARP daemon (`warp-svc`) or run `warp-cli` |
 | `sanpedro <jail> start [--foreground]` | Boot a jail (detached by default) |
 | `sanpedro <jail> stop [--force]` | Gracefully shut down (or force-terminate) a running jail |
 | `sanpedro <jail> restart [--force]` | Stop (if running) and start a jail |
 | `sanpedro <jail> status [--json]` | Detailed status, uptime, services, and active jobs |
-| `sanpedro <jail> logs [stream] [-n N] [-f] [--list]` | View or follow host/guest logs (`console`, `supervisor`, `passt`, `waypipe`, `display`, `dbus`, `notify`, `pipewire`, `opencode`, `chromium`, ...) |
+| `sanpedro <jail> logs [stream] [-n N] [-f] [--list]` | View or follow host/guest logs (`console`, `supervisor`, `passt`, `waypipe`, `display`, `dbus`, `notify`, `system-dbus`, `pipewire`, `opencode`, `sshd`, `warp`, `chromium`, ...) |
 | `sanpedro <jail> chrome [url]` | Launch isolated Chromium on Wayland (`--class=sanpedro-<jail>`) |
 | `sanpedro <jail> term [-- <cmd>...]` | Launch Ghostty on Wayland (alias: `ghostty`) |
 | `sanpedro <jail> autostart list \| enable <target> \| disable <target>` | Manage guest XDG `.desktop` autostart entries |
@@ -327,6 +329,10 @@ password = ""               # optional RFC 1929 auth password (enforced on host 
 [notifications]
 enabled = true              # forward guest org.freedesktop.Notifications over vsock:5004 (when display != "none")
 
+[warp]
+enabled = false             # opt-in headless Cloudflare WARP (`warp-svc`); requires `net = "passt"`
+autostart = false           # start `warp-svc` automatically on VM boot (requires `enabled = true`)
+
 [window]
 class = "sanpedro-acme"
 title_prefix = "[acme] "
@@ -373,7 +379,7 @@ Sensitive files (`project.toml`, `fido.sock`, `fido2.lock`, `proxy.sock`, `notif
 
 - **Shell & prompt:** `zsh` (default login shell), Oh My Zsh (`/usr/share/oh-my-zsh`), `zsh-autosuggestions`, `zsh-syntax-highlighting`, `zsh-completions`, `starship` (seeded `~/.config/starship.toml` showing the `sanpedro-<jail>` hostname), cleaned-up `~/.zshrc`
 - **GUI & audio:** `chromium` (seeded `~/.config/chromium-flags.conf`), `ghostty`, `sommelier`, `waypipe`, `xorg-xwayland`, `mesa`, `vulkan-radeon`, `pipewire`, `pipewire-pulse`, `pipewire-alsa`, `wireplumber`, `dbus`, `noto-fonts`, `noto-fonts-emoji`, `wl-clipboard`
-- **Networking & VPN:** `iproute2`, `wireguard-tools`, `openresolv`, `nftables`, `sudo`
+- **Networking & VPN:** `iproute2`, `wireguard-tools`, `tailscale`, `cloudflared`, `openconnect`, `openvpn`, Cloudflare WARP headless (`warp-svc`, `warp-cli`, `warp-diag`, `warp-dex`), `openresolv`, `nftables`, `libpcap`, `tpm2-tss`, `nss`, `dmidecode`, `sudo`
 - **AI & GitHub:** `opencode` (default config enables `@anthonyhaussman/opencode-agy-auth` and `/usr/local/bin/browse mcp`; edit `rootfs/opencode-default.json` to customize), `opencode-desktop`, `claude-code`, `antigravity-cli`, `github-cli`, `browse` (installed when host Omarchy keyrings are present; optional on non-Omarchy hosts)
 - **CLI utilities:** `eza` (+ `/usr/local/bin/exa` symlink), `bat`, `batdoc` (`v1.8.1`), `fzf`, `ripgrep`, `fd`, `jq`, `curl`, `git`, `tmux`, `openssh`, `libfido2` (`fido2-token`), `procps-ng` (`top`), `htop`, `btop`, `less`, `tree`, `lsof`, `strace`, `unzip`, `zip`, `vi`, `vim`
 - **Toolchains:** `python`, `python-pip`, `uv`, `rust` (`rustc`, `cargo`, `rustfmt`, `clippy`), `rust-analyzer`, `llvm`, `clang`, `lld`, `gcc`, `pkgconf`, `make`, `cmake`
@@ -390,6 +396,8 @@ Sensitive files (`project.toml`, `fido.sock`, `fido2.lock`, `proxy.sock`, `notif
 4. **Secrets in `sanpedro-boot.json`:** `sanpedro-boot.json` is overlay-mounted `0444`; never place secrets like `opencode.password` in `BootConfig` — send them over vsock `5000` instead.
 5. **Graceful stop timeout:** if a jail hits the 8s graceful stop timeout, `sanpedro <jail> stop --force` verifies the PID matches `sanpedro` and terminates the VM process group cleanly while `vm.lock` is held.
 6. **Overlay file mount limit:** single-file overlay mounts (`krun_fs_add_overlay_file`) are capped at 16 MiB (`MAX_OVERLAY_FILE_BYTES`) and must be regular read-only files outside `shared_dir`.
+7. **Cloudflare WARP + SOCKS5 proxy combo:** create a jail with `sanpedro init corp --warp --proxy` (sets `net = "passt"`, `[warp] enabled = true`, `[proxy] enabled = true`), start WARP (`sanpedro corp warp start`), enroll (`sanpedro corp warp cli registration new <org>`), and connect (`sanpedro corp warp cli connect`). WARP state (`/var/lib/cloudflare-warp`) is symlinked to `/home/sanpedro/.local/state/sanpedro/warp`, so registration and device identity survive `sanpedro corp upgrade`. On the host, `eval "$(sanpedro corp proxy env)"` routes host CLI/browser traffic through the jail's WARP tunnel over `vsock:5003` — unaffected by WARP's guest routing rules or kill-switch.
+8. **WARP Linux Device Posture inside `libkrun`:** Require WARP, Gateway, OS version, File, Application, and Client Certificate posture checks work natively inside the microVM. Two hardware-probing checks have expected VM limits: `disk_encryption` inspects guest `lsblk` for `crypt` devices (not present on a virtiofs root), and `serial_number` reads SMBIOS/DMI tables (`dmidecode` / `/sys/class/dmi`) which `libkrun` does not expose.
 
 ---
 
