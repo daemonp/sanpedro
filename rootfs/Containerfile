@@ -21,33 +21,45 @@ FROM docker.io/library/archlinux:latest
 
 ARG SANPEDRO_UID=1000
 ARG SANPEDRO_GID=1000
+ARG WITH_OMARCHY_REPO=1
 
-# Configure Omarchy pacman repository for opencode, claude-code, and antigravity-cli.
+# Optionally configure Omarchy pacman repository for opencode, claude-code, and antigravity-cli
+# when host Omarchy keyrings were provided in the build context.
 COPY omarchy-keyring/ /usr/share/pacman/keyrings/
-RUN printf '\n[omarchy]\nServer = https://pkgs.omarchy.org/stable/$arch\n' >> /etc/pacman.conf && \
-    pacman-key --init && \
-    pacman-key --populate archlinux omarchy
+RUN pacman-key --init && \
+    if [ "${WITH_OMARCHY_REPO}" = "1" ] && [ -f /usr/share/pacman/keyrings/omarchy.gpg ]; then \
+        printf '\n[omarchy]\nServer = https://pkgs.omarchy.org/stable/$arch\n' >> /etc/pacman.conf && \
+        pacman-key --populate archlinux omarchy; \
+    else \
+        pacman-key --populate archlinux; \
+    fi
 
-RUN pacman -Syu --noconfirm --needed \
-    # GUI, Wayland, GPU, audio, fonts
-    chromium ghostty waypipe mesa vulkan-radeon pipewire pipewire-pulse pipewire-alsa wireplumber \
-    dbus noto-fonts noto-fonts-emoji xdg-utils wl-clipboard ca-certificates \
-    wayland libdrm pixman libxkbcommon libxcb xcb-util-wm xorg-xwayland \
-    # AI & GitHub tooling (from [omarchy] and [extra])
-    opencode opencode-desktop claude-code antigravity-cli github-cli \
-    # Python toolchain
-    python python-pip uv \
-    # Rust toolchain (Arch `rust` bundles rustc, cargo, rustfmt, clippy)
-    rust rust-analyzer \
-    # LLVM & native build toolchain
-    llvm clang lld gcc pkgconf make cmake \
-    # Core CLI & runtime utilities
-    git tmux ripgrep fd fzf jq curl openssh libfido2 bash zsh \
-    zsh-autosuggestions zsh-syntax-highlighting zsh-completions \
-    eza starship bat \
-    iproute2 shadow sudo which procps-ng \
-    wireguard-tools openresolv nftables \
-    htop btop less tree lsof strace unzip zip vi vim && \
+RUN OMARCHY_PKGS=""; \
+    if [ "${WITH_OMARCHY_REPO}" = "1" ] && [ -f /usr/share/pacman/keyrings/omarchy.gpg ]; then \
+        OMARCHY_PKGS="opencode opencode-desktop claude-code antigravity-cli"; \
+    fi; \
+    pacman -Syu --noconfirm --needed \
+        # GUI, Wayland, GPU, audio, fonts
+        chromium ghostty waypipe mesa vulkan-radeon pipewire pipewire-pulse pipewire-alsa wireplumber \
+        dbus noto-fonts noto-fonts-emoji xdg-utils wl-clipboard ca-certificates \
+        wayland libdrm pixman libxkbcommon libxcb xcb-util-wm xorg-xwayland \
+        # AI & GitHub tooling
+        github-cli ${OMARCHY_PKGS} \
+        # Python toolchain
+        python python-pip uv \
+        # Rust toolchain (Arch `rust` bundles rustc, cargo, rustfmt, clippy)
+        rust rust-analyzer \
+        # LLVM & native build toolchain
+        llvm clang lld gcc pkgconf make cmake \
+        # Core CLI & runtime utilities
+        git tmux ripgrep fd fzf jq curl openssh libfido2 bash zsh \
+        zsh-autosuggestions zsh-syntax-highlighting zsh-completions \
+        eza starship bat \
+        iproute2 shadow sudo which procps-ng \
+        wireguard-tools openresolv nftables \
+        htop btop less tree lsof strace unzip zip vi vim && \
+    sed -i 's/^#en_US\.UTF-8 UTF-8/en_US.UTF-8 UTF-8/' /etc/locale.gen && \
+    locale-gen && \
     # `pacman -Scc --noconfirm` answers N to the default [y/N] prompt and leaves
     # ~1.2 GiB of .pkg.tar.zst files behind; clear the cache explicitly.
     find /var/cache/pacman/pkg -mindepth 1 -delete
@@ -60,23 +72,15 @@ RUN curl -fsSL -o /tmp/batdoc.pkg.tar.zst \
     rm -f /tmp/batdoc.pkg.tar.zst && \
     ln -sf /usr/bin/eza /usr/local/bin/exa
 
-# Install Oh My Zsh cleanly into /usr/share/oh-my-zsh (shared across per-client home mounts).
+# Install Oh My Zsh cleanly into /usr/share/oh-my-zsh (shared across per-jail home mounts).
 RUN git clone --depth 1 https://github.com/ohmyzsh/ohmyzsh.git /usr/share/oh-my-zsh && \
     rm -rf /usr/share/oh-my-zsh/.git && \
     mkdir -p /usr/share/oh-my-zsh/custom/plugins && \
     ln -sfn /usr/share/zsh/plugins/zsh-autosuggestions /usr/share/oh-my-zsh/custom/plugins/zsh-autosuggestions && \
     ln -sfn /usr/share/zsh/plugins/zsh-syntax-highlighting /usr/share/oh-my-zsh/custom/plugins/zsh-syntax-highlighting
 
-COPY --from=sommelier-builder /out/usr/local/bin/sommelier /usr/local/bin/sommelier
-COPY sanpedro-agent /init.sanpedro
-COPY opencode-default.json /usr/share/sanpedro/opencode.json
-COPY zshrc /usr/share/sanpedro/zshrc
-COPY starship.toml /usr/share/sanpedro/starship.toml
-COPY chromium-flags.conf /usr/share/sanpedro/chromium-flags.conf
-COPY pipewire-virtio-snd.conf /etc/pipewire/pipewire.conf.d/10-virtio-snd.conf
 RUN curl -fsSL https://opencode.ai/browse/install | XDG_BIN_HOME=/usr/local/bin bash -s -- --no-setup && \
-    chmod 0755 /init.sanpedro /usr/local/bin/sommelier /usr/local/bin/browse && \
-    chmod 0644 /usr/share/sanpedro/opencode.json /usr/share/sanpedro/zshrc /usr/share/sanpedro/starship.toml /usr/share/sanpedro/chromium-flags.conf /etc/pipewire/pipewire.conf.d/10-virtio-snd.conf
+    chmod 0755 /usr/local/bin/browse
 
 # Ensure host-matched UID/GID user `sanpedro` with GPU/audio group memberships.
 RUN groupadd -g "${SANPEDRO_GID}" -o sanpedro && \
@@ -87,3 +91,15 @@ RUN groupadd -g "${SANPEDRO_GID}" -o sanpedro && \
     chmod 0440 /etc/sudoers.d/sanpedro && \
     chown 0:0 /etc/sudoers.d/sanpedro && \
     visudo -cf /etc/sudoers.d/sanpedro
+
+# Copy frequently edited local artifacts last so Rust/config changes keep the
+# expensive package and tool layers cached.
+COPY --from=sommelier-builder /out/usr/local/bin/sommelier /usr/local/bin/sommelier
+COPY opencode-default.json /usr/share/sanpedro/opencode.json
+COPY zshrc /usr/share/sanpedro/zshrc
+COPY starship.toml /usr/share/sanpedro/starship.toml
+COPY chromium-flags.conf /usr/share/sanpedro/chromium-flags.conf
+COPY pipewire-virtio-snd.conf /etc/pipewire/pipewire.conf.d/10-virtio-snd.conf
+COPY sanpedro-agent /init.sanpedro
+RUN chmod 0755 /init.sanpedro /usr/local/bin/sommelier && \
+    chmod 0644 /usr/share/sanpedro/opencode.json /usr/share/sanpedro/zshrc /usr/share/sanpedro/starship.toml /usr/share/sanpedro/chromium-flags.conf /etc/pipewire/pipewire.conf.d/10-virtio-snd.conf

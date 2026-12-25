@@ -650,8 +650,7 @@ pub fn remove_project(global: &GlobalConfig, name: &str) -> Result<()> {
             delete_rootfs(&paths.root)
                 .with_context(|| format!("failed to remove {}", paths.root.display()))?;
         } else {
-            return Err(err)
-                .with_context(|| format!("failed to remove {}", paths.root.display()));
+            return Err(err).with_context(|| format!("failed to remove {}", paths.root.display()));
         }
     }
     Ok(())

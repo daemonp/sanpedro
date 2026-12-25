@@ -17,6 +17,8 @@ CONFIG_URL="https://raw.githubusercontent.com/containers/libkrunfw/${LIBKRUNFW_T
 TARBALL_CACHE="${CACHE_DIR}/linux-${KERNEL_TAG}.tar.gz"
 CONFIG_CACHE="${CACHE_DIR}/config-libkrunfw-${LIBKRUNFW_TAG}-x86_64"
 
+TARBALL_TMP="${TARBALL_CACHE}.tmp.$$"
+CONFIG_TMP="${CONFIG_CACHE}.tmp.$$"
 STAGING_KERNEL="${KERNEL_DIR}/.vmlinux.tmp.$$"
 STAGING_CONFIG="${KERNEL_DIR}/.vmlinux.config.tmp.$$"
 CTX_DIR="$(mktemp -d)"
@@ -27,7 +29,7 @@ cleanup() {
         podman rm -f "${CID}" >/dev/null 2>&1 || true
     fi
     rm -rf "${CTX_DIR}"
-    rm -f "${STAGING_KERNEL}" "${STAGING_CONFIG}"
+    rm -f "${STAGING_KERNEL}" "${STAGING_CONFIG}" "${TARBALL_TMP}" "${CONFIG_TMP}"
 }
 trap cleanup EXIT
 
@@ -37,21 +39,21 @@ if [[ ! -s "${TARBALL_CACHE}" ]]; then
     git clone --depth 1 --branch "${KERNEL_TAG}" --single-branch "${REPO_URL}" "${CTX_DIR}/repo"
     git -C "${CTX_DIR}/repo" archive --format=tar.gz \
         --prefix="linux-${LIBKRUNFW_TAG#v}-${KERNEL_VERSION}/" \
-        HEAD -o "${TARBALL_CACHE}.tmp"
+        HEAD -o "${TARBALL_TMP}"
     rm -rf "${CTX_DIR}/repo"
-    mv "${TARBALL_CACHE}.tmp" "${TARBALL_CACHE}"
+    mv "${TARBALL_TMP}" "${TARBALL_CACHE}"
 fi
 if [[ ! -s "${CONFIG_CACHE}" ]]; then
     echo "[sanpedro-kernel] Downloading libkrunfw ${LIBKRUNFW_TAG} x86_64 config..."
-    curl -fsSL --retry 5 --retry-all-errors --retry-delay 2 "${CONFIG_URL}" -o "${CONFIG_CACHE}.tmp"
-    mv "${CONFIG_CACHE}.tmp" "${CONFIG_CACHE}"
+    curl -fsSL --retry 5 --retry-all-errors --retry-delay 2 "${CONFIG_URL}" -o "${CONFIG_TMP}"
+    mv "${CONFIG_TMP}" "${CONFIG_CACHE}"
 fi
 
 cp "${SCRIPT_DIR}/Containerfile" "${CTX_DIR}/Containerfile"
 cp "${TARBALL_CACHE}" "${CTX_DIR}/linux.tar.gz"
 cp "${CONFIG_CACHE}" "${CTX_DIR}/base.config"
 
-echo "[sanpedro-kernel] Building Linux ${KERNEL_VERSION} (libkrunfw ${LIBKRUNFW_TAG} + HID/HIDRAW/UHID)..."
+echo "[sanpedro-kernel] Building Linux ${KERNEL_VERSION} (libkrunfw ${LIBKRUNFW_TAG} + HID/UHID + WireGuard/nftables)..."
 podman build \
     --build-arg "LIBKRUNFW_TAG=${LIBKRUNFW_TAG}" \
     --build-arg "KERNEL_VERSION=${KERNEL_VERSION}" \

@@ -427,10 +427,7 @@ fn seed_default_opencode_service_config_at(
     let mut opened = None;
     for _ in 0..8 {
         let seq = TMP_SEQ.fetch_add(1, Ordering::Relaxed);
-        let candidate = config_dir.join(format!(
-            ".service.json.{}.{seq}.tmp",
-            std::process::id()
-        ));
+        let candidate = config_dir.join(format!(".service.json.{}.{seq}.tmp", std::process::id()));
         match OpenOptions::new()
             .write(true)
             .create_new(true)

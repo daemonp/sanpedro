@@ -209,15 +209,15 @@ fn read_desktop_file_bounded(path: &Path) -> std::io::Result<String> {
         ));
     }
     let mut buf = Vec::new();
-    file.take(MAX_DESKTOP_FILE_BYTES + 1).read_to_end(&mut buf)?;
+    file.take(MAX_DESKTOP_FILE_BYTES + 1)
+        .read_to_end(&mut buf)?;
     if buf.len() as u64 > MAX_DESKTOP_FILE_BYTES {
         return Err(std::io::Error::new(
             std::io::ErrorKind::InvalidData,
             format!("exceeds {MAX_DESKTOP_FILE_BYTES} bytes"),
         ));
     }
-    String::from_utf8(buf)
-        .map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidData, e))
+    String::from_utf8(buf).map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidData, e))
 }
 
 /// Load enabled `.desktop` entries across XDG autostart dirs, where later

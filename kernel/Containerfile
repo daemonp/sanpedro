@@ -23,6 +23,7 @@ RUN tar -xf /src/linux.tar.gz && \
     ./scripts/config --enable CONFIG_HID_GENERIC && \
     ./scripts/config --enable CONFIG_HIDRAW && \
     ./scripts/config --enable CONFIG_UHID && \
+    ./scripts/config --enable CONFIG_TUN && \
     ./scripts/config --enable CONFIG_WIREGUARD && \
     ./scripts/config --enable CONFIG_IP_ADVANCED_ROUTER && \
     ./scripts/config --enable CONFIG_IP_MULTIPLE_TABLES && \

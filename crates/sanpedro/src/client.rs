@@ -344,8 +344,8 @@ impl AgentClient {
                 _ => {}
             }
         }
-        let exit_code = exit_code
-            .context("guest agent disconnected before reporting process exit")?;
+        let exit_code =
+            exit_code.context("guest agent disconnected before reporting process exit")?;
         Ok((exit_code, String::from_utf8_lossy(&stderr).into_owned()))
     }
 

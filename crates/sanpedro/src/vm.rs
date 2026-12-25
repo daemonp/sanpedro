@@ -629,7 +629,8 @@ pub fn run_krun_in_userns(
         proj.network.dns.clone()
     };
     if proj.net == NetMode::Passt && !proj.network.ipv6 {
-        nameservers.retain(|ns| !matches!(ns.parse::<std::net::IpAddr>(), Ok(std::net::IpAddr::V6(_))));
+        nameservers
+            .retain(|ns| !matches!(ns.parse::<std::net::IpAddr>(), Ok(std::net::IpAddr::V6(_))));
     }
     let boot_cfg = BootConfig {
         project_name: proj.name.clone(),

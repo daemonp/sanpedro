@@ -483,7 +483,12 @@ pub fn handle_launch_gui(
         .stdout(Stdio::from(log_file))
         .stderr(Stdio::from(log_err));
     detach_session(&mut cmd);
-    drop_privileges_and_chdir(&mut cmd, boot.uid, boot.gid, Some(cwd.unwrap_or("/workspace")));
+    drop_privileges_and_chdir(
+        &mut cmd,
+        boot.uid,
+        boot.gid,
+        Some(cwd.unwrap_or("/workspace")),
+    );
 
     match child_reaper().spawn_registered(&mut cmd) {
         Ok((child, _exit_rx)) => {

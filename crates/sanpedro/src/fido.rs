@@ -1,14 +1,15 @@
 use anyhow::{Context, Result, anyhow};
 use sanpedro_proto::fido::{
-    CTAP2_CMD_CLIENT_PIN, CTAP2_CMD_GET_ASSERTION, CTAP2_CMD_GET_INFO, CTAP2_CMD_GET_NEXT_ASSERTION,
-    CTAP2_CMD_MAKE_CREDENTIAL, CTAP2_CMD_SELECTION, CTAP2_ERR_INVALID_COMMAND,
-    CTAP2_ERR_OPERATION_DENIED, CTAPHID_BROADCAST_CID, CTAPHID_CMD_CANCEL, CTAPHID_CMD_CBOR,
-    CTAPHID_CMD_ERROR, CTAPHID_CMD_INIT, CTAPHID_CMD_KEEPALIVE, CTAPHID_CMD_PING,
-    CTAPHID_CMD_WINK, CTAPHID_ERR_CHANNEL_BUSY, CTAPHID_ERR_INVALID_CHANNEL,
-    CTAPHID_ERR_INVALID_CMD, CTAPHID_ERR_INVALID_LEN, CTAPHID_ERR_INVALID_PAR,
-    CTAPHID_ERR_MSG_TIMEOUT, CTAPHID_ERR_OTHER, CTAPHID_REPORT_LEN, CtapHidAssembler,
-    CtapHidMessage, HidPacket, error_packet, fragment_ctaphid, hid_descriptor_is_fido,
-    init_packet_cmd, is_init_packet, packet_cid, set_packet_cid, write_hid_packet,
+    CTAP2_CMD_CLIENT_PIN, CTAP2_CMD_GET_ASSERTION, CTAP2_CMD_GET_INFO,
+    CTAP2_CMD_GET_NEXT_ASSERTION, CTAP2_CMD_MAKE_CREDENTIAL, CTAP2_CMD_SELECTION,
+    CTAP2_ERR_INVALID_COMMAND, CTAP2_ERR_OPERATION_DENIED, CTAPHID_BROADCAST_CID,
+    CTAPHID_CMD_CANCEL, CTAPHID_CMD_CBOR, CTAPHID_CMD_ERROR, CTAPHID_CMD_INIT,
+    CTAPHID_CMD_KEEPALIVE, CTAPHID_CMD_PING, CTAPHID_CMD_WINK, CTAPHID_ERR_CHANNEL_BUSY,
+    CTAPHID_ERR_INVALID_CHANNEL, CTAPHID_ERR_INVALID_CMD, CTAPHID_ERR_INVALID_LEN,
+    CTAPHID_ERR_INVALID_PAR, CTAPHID_ERR_MSG_TIMEOUT, CTAPHID_ERR_OTHER, CTAPHID_REPORT_LEN,
+    CtapHidAssembler, CtapHidMessage, HidPacket, error_packet, fragment_ctaphid,
+    hid_descriptor_is_fido, init_packet_cmd, is_init_packet, packet_cid, set_packet_cid,
+    write_hid_packet,
 };
 use std::collections::HashSet;
 use std::fs::{self, File, OpenOptions};
@@ -266,9 +267,7 @@ pub fn parse_ctap_request(payload: &[u8]) -> Option<CtapRequestInfo> {
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum BrokerDecision {
-    Allow {
-        notify_rp: Option<Option<String>>,
-    },
+    Allow { notify_rp: Option<Option<String>> },
     DenyCtapHid(u8),
     DenyCtap2(u8),
 }
@@ -278,10 +277,7 @@ pub enum BrokerDecision {
 /// Blocks legacy CTAP1/U2F (`MSG`), `LOCK`, destructive/admin CTAP2 commands
 /// (`Reset`, `setPIN`/`changePIN`, `CredentialManagement`, `Config`, vendor
 /// commands), and any RP ID outside `allowed_rp_ids`.
-pub fn evaluate_ctaphid_policy(
-    msg: &CtapHidMessage,
-    allowed_rp_ids: &[String],
-) -> BrokerDecision {
+pub fn evaluate_ctaphid_policy(msg: &CtapHidMessage, allowed_rp_ids: &[String]) -> BrokerDecision {
     match msg.cmd {
         CTAPHID_CMD_PING | CTAPHID_CMD_WINK => BrokerDecision::Allow { notify_rp: None },
         CTAPHID_CMD_CBOR => {

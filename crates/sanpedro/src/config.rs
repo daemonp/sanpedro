@@ -312,12 +312,12 @@ pub fn default_config_path() -> PathBuf {
 
 pub fn load_global_config(path: &Path) -> Result<GlobalConfig, ConfigError> {
     let mut cfg = match fs::read_to_string(path) {
-        Ok(content) => toml::from_str::<GlobalConfig>(&content).map_err(|source| {
-            ConfigError::TomlRead {
+        Ok(content) => {
+            toml::from_str::<GlobalConfig>(&content).map_err(|source| ConfigError::TomlRead {
                 path: path.to_path_buf(),
                 source,
-            }
-        })?,
+            })?
+        }
         Err(source) if source.kind() == io::ErrorKind::NotFound => GlobalConfig::default(),
         Err(source) => {
             return Err(ConfigError::Io {

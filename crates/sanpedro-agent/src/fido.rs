@@ -355,7 +355,11 @@ fn run_uhid_bridge(uid: u32, gid: u32, ready_tx: mpsc::SyncSender<Option<String>
                                 eprintln!(
                                     "[sanpedro-agent] failed to connect to host FIDO broker on vsock:{FIDO_VSOCK_PORT}: {err}"
                                 );
-                                send_uhid_ctap_error(&mut uhid, packet_cid(&pkt), CTAPHID_ERR_OTHER);
+                                send_uhid_ctap_error(
+                                    &mut uhid,
+                                    packet_cid(&pkt),
+                                    CTAPHID_ERR_OTHER,
+                                );
                                 continue;
                             }
                         }

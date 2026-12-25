@@ -309,7 +309,7 @@ wait_for_opencode() {
     local _ path code unauth_code
     for _ in $(seq 1 60); do
         for path in /api/info /; do
-            code="$(curl -s -o /dev/null -w '%{http_code}' --max-time 2 -u "opencode:${password}" "http://127.0.0.1:${port}${path}" || true)"
+            code="$(printf 'user = "opencode:%s"\n' "${password}" | curl -s -o /dev/null -w '%{http_code}' --max-time 2 -K - "http://127.0.0.1:${port}${path}" || true)"
             if [[ "${code}" =~ ^[23] ]]; then
                 unauth_code="$(curl -s -o /dev/null -w '%{http_code}' --max-time 2 "http://127.0.0.1:${port}${path}" || true)"
                 if [[ "${unauth_code}" == "000" ]]; then
