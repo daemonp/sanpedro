@@ -360,12 +360,19 @@ impl KrunLib {
         > = unsafe { self.lib.get(b"krun_fs_add_overlay_file\0")? };
         let c_tag = CString::new(fs_tag)?;
         let c_path = CString::new(rel_path)?;
+        // Never pass Rust's dangling `0x1` slice pointer to C when `data` is empty.
+        static EMPTY_OVERLAY: [u8; 1] = [0];
+        let data_ptr = if data.is_empty() {
+            EMPTY_OVERLAY.as_ptr()
+        } else {
+            data.as_ptr()
+        };
         check_rc("krun_fs_add_overlay_file", unsafe {
             f(
                 ctx_id,
                 c_tag.as_ptr(),
                 c_path.as_ptr(),
-                data.as_ptr(),
+                data_ptr,
                 data.len(),
                 mode,
                 one_shot,

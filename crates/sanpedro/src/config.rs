@@ -311,11 +311,14 @@ pub fn default_config_path() -> PathBuf {
 }
 
 pub fn load_global_config(path: &Path) -> Result<GlobalConfig, ConfigError> {
-    let content = match fs::read_to_string(path) {
-        Ok(content) => content,
-        Err(source) if source.kind() == io::ErrorKind::NotFound => {
-            return Ok(GlobalConfig::default());
-        }
+    let mut cfg = match fs::read_to_string(path) {
+        Ok(content) => toml::from_str::<GlobalConfig>(&content).map_err(|source| {
+            ConfigError::TomlRead {
+                path: path.to_path_buf(),
+                source,
+            }
+        })?,
+        Err(source) if source.kind() == io::ErrorKind::NotFound => GlobalConfig::default(),
         Err(source) => {
             return Err(ConfigError::Io {
                 path: path.to_path_buf(),
@@ -323,15 +326,36 @@ pub fn load_global_config(path: &Path) -> Result<GlobalConfig, ConfigError> {
             });
         }
     };
-    let cfg: GlobalConfig = toml::from_str(&content).map_err(|source| ConfigError::TomlRead {
-        path: path.to_path_buf(),
-        source,
-    })?;
+    if let Ok(env_data) = std::env::var("SANPEDRO_DATA_DIR")
+        && !env_data.is_empty()
+    {
+        cfg.data_dir = env_data;
+    } else if cfg.data_dir == default_data_dir()
+        && let Ok(xdg_data) = std::env::var("XDG_DATA_HOME")
+        && !xdg_data.is_empty()
+    {
+        cfg.data_dir = PathBuf::from(xdg_data)
+            .join("sanpedro")
+            .to_string_lossy()
+            .into_owned();
+    }
     let home = host_home_dir();
     for m in &cfg.mounts {
         validate_mount_spec(m, &home)?;
     }
     Ok(cfg)
+}
+
+pub fn validate_workspace_path(raw: &str, home: &Path) -> Result<(), ConfigError> {
+    if raw.is_empty() {
+        return Ok(());
+    }
+    let spec = MountSpec {
+        host: raw.to_string(),
+        guest: "/workspace".to_string(),
+        ro: false,
+    };
+    validate_mount_spec(&spec, home)
 }
 
 pub fn load_project_config(path: &Path) -> Result<ProjectConfig, ConfigError> {
@@ -346,6 +370,7 @@ pub fn load_project_config(path: &Path) -> Result<ProjectConfig, ConfigError> {
     validate_project_name(&proj.name)?;
     validate_network_config(&proj.network)?;
     let home = host_home_dir();
+    validate_workspace_path(&proj.workspace_path, &home)?;
     for m in &proj.mounts {
         validate_mount_spec(m, &home)?;
     }

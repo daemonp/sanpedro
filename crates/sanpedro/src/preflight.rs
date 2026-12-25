@@ -3,11 +3,11 @@ use crate::config::{
     validate_mount_spec,
 };
 use crate::display::{DisplayBackend, resolve_display_backend};
-use crate::krun_ffi::{KRUN_FEATURE_NET, KrunLib};
+use crate::krun_ffi::{KRUN_FEATURE_GPU, KRUN_FEATURE_NET, KrunLib};
 use crate::net::{NetBackend, resolve_net_backend};
 use crate::store::ProjectPaths;
 use anyhow::{Context, Result, bail};
-use sanpedro_proto::boot::{GuestMount, NetMode};
+use sanpedro_proto::boot::{DisplayMode, GuestMount, NetMode};
 use std::fs::{self, OpenOptions};
 use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
@@ -226,15 +226,26 @@ fn preflight_check_impl(
     }
     check_kvm()?;
 
+    let home = host_home_dir();
+    if !proj.workspace_path.is_empty() {
+        crate::config::validate_workspace_path(&proj.workspace_path, &home)?;
+        if !paths.workspace.is_dir() {
+            bail!(
+                "workspace path {} does not exist or is not a directory",
+                paths.workspace.display()
+            );
+        }
+    }
+
     let shared_dir = global.shared_dir_path();
     if opts.create_shared_dir {
         fs::create_dir_all(&shared_dir)?;
     }
     let merged = merge_mounts(&global.mounts, &proj.mounts);
     let mounts = if opts.read_overlay_bytes {
-        classify_mounts(&merged, &shared_dir, &host_home_dir())?
+        classify_mounts(&merged, &shared_dir, &home)?
     } else {
-        classify_mounts_metadata_only(&merged, &shared_dir, &host_home_dir())?
+        classify_mounts_metadata_only(&merged, &shared_dir, &home)?
     };
 
     let display = resolve_display_backend(proj, paths)?;
@@ -253,6 +264,14 @@ fn preflight_check_impl(
 
     let net = resolve_net_backend(proj);
     let krun = KrunLib::load()?;
+    if proj.display == DisplayMode::CrossDomain && !krun.has_feature(KRUN_FEATURE_GPU)? {
+        bail!(
+            "installed libkrun lacks GPU/virgl support (krun_has_feature(KRUN_FEATURE_GPU) is false); set `display = \"waypipe\"` or `display = \"none\"`"
+        );
+    }
+    if proj.display == DisplayMode::Waypipe && find_in_path("waypipe").is_none() {
+        bail!("display = \"waypipe\" requires `waypipe` in PATH");
+    }
     if proj.net == NetMode::Passt {
         if opts.require_passt_in_path && find_in_path("passt").is_none() {
             bail!(
