@@ -2,9 +2,9 @@
 
 An open-air prison for autonomous agents, corporate compliance stacks, and anything else you don't trust with your host.
 
-Named after El Penal de San Pedro in La Paz — where the guards hold the outer wall and the residents govern everything inside — `sanpedro` puts each environment inside its own Arch Linux microVM powered by [`libkrun`](https://github.com/containers/libkrun). Every jail gets a real KVM boundary, a copy-on-write rootfs, an isolated home directory, and native Wayland windows, with zero host credentials mounted.
+It's named after El Penal de San Pedro in La Paz, where the guards hold the outer wall and the residents run everything inside. `sanpedro` puts each environment in its own microVM via [libkrun](https://github.com/containers/libkrun) with a real KVM boundary, copy-on-write rootfs, isolated home directory, and native Wayland windows—without mounting your host credentials.
 
-Give an autonomous coding agent full root inside its own cell. Hand an intrusive corporate VPN, endpoint sensor, or locked-down browser profile a pristine Linux host it can police to its heart's content — while your actual machine stays sovereign. Separate identities, clients, and blast radii without dual-booting, carrying a second laptop, or letting someone else's tooling colonize your host.
+The goal is practical separation without dual-booting or carrying a second laptop. You can give an AI agent full root inside its own cell, or hand a corporate VPN, endpoint sensor, or locked-down browser a clean Linux machine it can manage while your host stays yours.
 
 Each jail gets its own:
 - Copy-on-write btrfs rootfs snapshot (recompressed with `zstd:15` at image build time)
