@@ -142,7 +142,10 @@ podman export "${CID}" \
 # Verify critical guest binaries, then defrag inside the same userns: Arch Linux
 # ships /etc/sudoers.d as mode 0750 owned by 0:0 (100000:100000 after userns
 # extraction), so host HOST_UID would get EACCES traversing it unprivileged.
-"${SANPEDRO_BIN}" __userns-exec -- bash -c '
+"${SANPEDRO_BIN}" __userns-exec -- bash -s -- \
+    "${STAGING_DIR}" "${COMPRESS_LEVEL}" "${IS_BTRFS}" "${WITH_OMARCHY_REPO}" \
+    "$(date -u +%Y-%m-%dT%H:%M:%SZ)" \
+    "$(git -C "${REPO_ROOT}" rev-parse --short HEAD 2>/dev/null || echo unknown)" <<'VERIFY_EOF'
     set -euo pipefail
     staging="$1"
     compress_level="$2"
@@ -152,6 +155,7 @@ podman export "${CID}" \
     required=(
         init.sanpedro usr/local/bin/sommelier usr/local/bin/browse usr/bin/waypipe
         usr/bin/chromium usr/bin/ghostty usr/bin/gh usr/bin/fido2-token
+        usr/bin/sshd usr/bin/ssh-keygen
         usr/bin/pipewire usr/bin/pipewire-pulse usr/bin/wireplumber usr/bin/dbus-daemon
         usr/bin/Xwayland usr/bin/zsh usr/bin/ip
         usr/bin/top usr/bin/htop usr/bin/btop usr/bin/less usr/bin/tree usr/bin/lsof usr/bin/wl-copy
@@ -196,9 +200,7 @@ podman export "${CID}" \
 
     printf '{"built_at":"%s","git_sha":"%s"}\n' "${5}" "${6}" > "${staging}/.sanpedro-build.json"
     chmod 0644 "${staging}/.sanpedro-build.json"
-' bash "${STAGING_DIR}" "${COMPRESS_LEVEL}" "${IS_BTRFS}" "${WITH_OMARCHY_REPO}" \
-    "$(date -u +%Y-%m-%dT%H:%M:%SZ)" \
-    "$(git -C "${REPO_ROOT}" rev-parse --short HEAD 2>/dev/null || echo unknown)"
+VERIFY_EOF
 
 OLD_DIR="${DATA_DIR}/rootfs/.base-old.$$"
 if [[ -e "${BASE_DIR}" || -L "${BASE_DIR}" ]]; then
