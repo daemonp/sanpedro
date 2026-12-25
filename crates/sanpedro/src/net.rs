@@ -81,10 +81,7 @@ fn forward_host_is_non_loopback(spec: &str) -> bool {
     if let Ok(ip) = host.parse::<std::net::IpAddr>() {
         return !ip.is_loopback();
     }
-    if host.eq_ignore_ascii_case("localhost") {
-        return false;
-    }
-    true
+    !host.eq_ignore_ascii_case("localhost")
 }
 
 /// Whether the effective OpenCode TCP forward(s) under `passt` expose the
