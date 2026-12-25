@@ -8,6 +8,7 @@ use sanpedro_agent::boot::{
 use sanpedro_agent::display::start_display_bridge;
 use sanpedro_agent::fido::start_fido_uhid_bridge;
 use sanpedro_agent::mounts::{apply_guest_mounts, mount_virtual_fs};
+use sanpedro_agent::notify::{run_notify_daemon, start_notify_daemon};
 use sanpedro_agent::proxy::start_socks5_vsock_server;
 use sanpedro_agent::server::{AgentRuntime, serve_vsock};
 use sanpedro_proto::boot::{BootConfig, CONTROL_VSOCK_PORT, DisplayMode, PROXY_VSOCK_PORT};
@@ -40,6 +41,14 @@ fn wait_for_dbus_socket(runtime_dir: &Path, pid: u32) {
 }
 
 fn main() {
+    if std::env::args().nth(1).as_deref() == Some("__notify-daemon") {
+        if let Err(e) = run_notify_daemon() {
+            eprintln!("[sanpedro-notify] fatal: {e}");
+            std::process::exit(1);
+        }
+        return;
+    }
+
     // Orphaned grandchildren must reparent here so ChildReaper's waitpid(-1)
     // collects them even when libkrun boots this process as PID 2.
     let subreaper = unsafe { libc::prctl(libc::PR_SET_CHILD_SUBREAPER, 1, 0, 0, 0) };
@@ -113,6 +122,18 @@ fn main() {
         wait_for_dbus_socket(&runtime_dir, pid);
     }
 
+    let notify_pid = if cfg.notifications && dbus_pid.is_some() {
+        match start_notify_daemon(&runtime_dir, cfg.uid, cfg.gid) {
+            Ok(child) => Some(child.id()),
+            Err(e) => {
+                eprintln!("[sanpedro-agent] notify daemon warning: {e}");
+                None
+            }
+        }
+    } else {
+        None
+    };
+
     if let Err(e) = setup_device_permissions(cfg.uid, cfg.gid) {
         eprintln!("[sanpedro-agent] device node permissions failed: {e}");
         std::process::exit(1);
@@ -151,6 +172,9 @@ fn main() {
     ));
     let mut helper_pids = Vec::new();
     if let Some(pid) = dbus_pid {
+        helper_pids.push(pid);
+    }
+    if let Some(pid) = notify_pid {
         helper_pids.push(pid);
     }
     helper_pids.extend(audio_children.iter().map(|child| child.id()));

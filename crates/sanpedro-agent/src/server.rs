@@ -297,6 +297,7 @@ mod tests {
             clipboard: false,
             pipewire: false,
             socks5_proxy: false,
+            notifications: false,
             fido2: false,
             opencode_port: None,
             title_prefix: "[test] ".into(),

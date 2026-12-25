@@ -259,6 +259,19 @@ impl Default for ProxyConfig {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct NotificationsConfig {
+    #[serde(default = "default_true")]
+    pub enabled: bool,
+}
+
+impl Default for NotificationsConfig {
+    fn default() -> Self {
+        Self { enabled: true }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(try_from = "RawProjectConfig")]
 pub struct ProjectConfig {
     pub name: String,
@@ -272,6 +285,7 @@ pub struct ProjectConfig {
     pub opencode: OpenCodeConfig,
     pub ssh: SshConfig,
     pub proxy: ProxyConfig,
+    pub notifications: NotificationsConfig,
     pub window: WindowConfig,
     pub yubikey: YubiKeyConfig,
     pub network: NetworkConfig,
@@ -302,6 +316,8 @@ struct RawProjectConfig {
     ssh: SshConfig,
     #[serde(default)]
     proxy: ProxyConfig,
+    #[serde(default)]
+    notifications: NotificationsConfig,
     #[serde(default)]
     window: WindowConfig,
     #[serde(default)]
@@ -345,6 +361,7 @@ impl TryFrom<RawProjectConfig> for ProjectConfig {
             opencode: raw.opencode,
             ssh: raw.ssh,
             proxy: raw.proxy,
+            notifications: raw.notifications,
             window: WindowConfig {
                 class,
                 title_prefix,
@@ -1510,6 +1527,7 @@ password = "deadbeef"
             },
             ssh: SshConfig::default(),
             proxy: ProxyConfig::default(),
+            notifications: NotificationsConfig { enabled: false },
             window: WindowConfig {
                 class: "custom-class".into(),
                 title_prefix: "custom ".into(),
@@ -1845,5 +1863,38 @@ password = "pw"
         assert!(validate_workspace_path("~", Path::new("/home/user")).is_err());
         assert!(validate_workspace_path("~/.ssh", Path::new("/home/user")).is_err());
         assert!(validate_workspace_path("~/src/acme", Path::new("/home/user")).is_ok());
+    }
+
+    #[test]
+    fn notifications_config_defaults_enabled_and_rejects_unknown_fields() {
+        let legacy = r#"
+name = "acme"
+[opencode]
+port = 4101
+password = "pw"
+"#;
+        let proj: ProjectConfig = toml::from_str(legacy).unwrap();
+        assert_eq!(proj.notifications, NotificationsConfig { enabled: true });
+
+        let disabled = r#"
+name = "acme"
+[opencode]
+port = 4101
+password = "pw"
+[notifications]
+enabled = false
+"#;
+        let proj: ProjectConfig = toml::from_str(disabled).unwrap();
+        assert!(!proj.notifications.enabled);
+
+        let bad = r#"
+name = "acme"
+[opencode]
+port = 4101
+password = "pw"
+[notifications]
+rate_limit = 5
+"#;
+        assert!(toml::from_str::<ProjectConfig>(bad).is_err());
     }
 }

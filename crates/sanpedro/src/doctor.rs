@@ -353,6 +353,11 @@ pub fn run_doctor(global: &GlobalConfig) -> DoctorReport {
             "waypipe",
             "required for `display = \"waypipe\"` jails",
         ),
+        check_optional_bin(
+            "notify",
+            "notify-send",
+            "optional; required for guest-to-host desktop notifications",
+        ),
         check_wayland(),
         check_base_image(global),
         check_kernel(global),

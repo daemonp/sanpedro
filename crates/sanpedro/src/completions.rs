@@ -62,6 +62,7 @@ const LOG_STREAMS: &[(&str, &str)] = &[
     ("waypipe", "Waypipe host sidecar log (host)"),
     ("display", "Guest sommelier/waypipe bridge log"),
     ("dbus", "Guest session D-Bus daemon log"),
+    ("notify", "Guest desktop notification daemon log"),
     ("pipewire", "Guest PipeWire audio daemon log"),
     ("wireplumber", "Guest WirePlumber session manager log"),
     ("pipewire-pulse", "Guest PipeWire PulseAudio bridge log"),
@@ -209,6 +210,10 @@ fn complete_flags(words: &[String], cur: &str) -> Vec<Candidate> {
                 "Authorize an initial SSH public key (.pub path or raw key)",
             ),
             ("--proxy", "Enable opt-in host-to-guest SOCKS5 proxy"),
+            (
+                "--no-notifications",
+                "Disable guest-to-host desktop notification forwarding",
+            ),
         ],
         ("ls" | "list" | "status" | "doctor", _, _) => {
             &[("--json", "Output machine-readable JSON")]
@@ -503,6 +508,36 @@ mod tests {
                 .map(|c| c.value.as_str())
                 .collect::<Vec<_>>(),
             vec!["--proxy"]
+        );
+
+        let words = vec![
+            "sanpedro".into(),
+            "init".into(),
+            "acme".into(),
+            "--no-".into(),
+        ];
+        let no_notify = complete_words(&global, 3, &words);
+        assert_eq!(
+            no_notify
+                .iter()
+                .map(|c| c.value.as_str())
+                .collect::<Vec<_>>(),
+            vec!["--no-notifications"]
+        );
+
+        let words = vec![
+            "sanpedro".into(),
+            "acme".into(),
+            "logs".into(),
+            "not".into(),
+        ];
+        let log_streams = complete_words(&global, 3, &words);
+        assert_eq!(
+            log_streams
+                .iter()
+                .map(|c| c.value.as_str())
+                .collect::<Vec<_>>(),
+            vec!["notify"]
         );
     }
 }
