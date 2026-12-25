@@ -102,6 +102,8 @@ pub struct BootConfig {
     pub socks5_proxy: bool,
     #[serde(default)]
     pub notifications: bool,
+    #[serde(default)]
+    pub warp_enabled: bool,
     pub title_prefix: String,
     pub nameservers: Vec<String>,
     pub env: BTreeMap<String, String>,
@@ -136,6 +138,7 @@ mod tests {
             pipewire: true,
             socks5_proxy: true,
             notifications: true,
+            warp_enabled: true,
             title_prefix: "[acme] ".into(),
             nameservers: vec!["1.1.1.1".into(), "9.9.9.9".into()],
             env: BTreeMap::from([("EDITOR".into(), "nvim".into())]),
@@ -169,6 +172,7 @@ mod tests {
         legacy.as_object_mut().unwrap().remove("pipewire");
         legacy.as_object_mut().unwrap().remove("socks5_proxy");
         legacy.as_object_mut().unwrap().remove("notifications");
+        legacy.as_object_mut().unwrap().remove("warp_enabled");
         let legacy_decoded: BootConfig = serde_json::from_value(legacy).unwrap();
         assert!(!legacy_decoded.fido2);
         assert_eq!(legacy_decoded.opencode_port, None);
@@ -176,6 +180,7 @@ mod tests {
         assert!(!legacy_decoded.pipewire);
         assert!(!legacy_decoded.socks5_proxy);
         assert!(!legacy_decoded.notifications);
+        assert!(!legacy_decoded.warp_enabled);
     }
 
     #[test]

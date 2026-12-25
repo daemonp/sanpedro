@@ -1,13 +1,14 @@
 use crate::boot::{detach_session, drop_privileges_and_chdir, open_safe_log_file};
 use crate::exec::build_child_env;
-use crate::mounts::ensure_no_symlink_components;
+use crate::mounts::{cstr_path, ensure_no_symlink_components};
 use crate::reaper::child_reaper;
 use sanpedro_proto::boot::BootConfig;
 use sanpedro_proto::rpc::{JobInfo, ServerMessage, ServiceAction, ServiceStatus};
 use std::collections::{BTreeMap, HashMap};
 use std::fs::{self, File, OpenOptions};
 use std::io::{self, Read, Seek, SeekFrom};
-use std::os::unix::fs::OpenOptionsExt;
+use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
+use std::os::unix::net::UnixStream;
 use std::path::{Component, Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::sync::Mutex;
@@ -17,6 +18,14 @@ use std::thread;
 use std::time::{Duration, Instant};
 
 const LOG_TAIL_MAX_BYTES: u64 = 256 * 1024;
+pub const WARP_SERVICE_NAME: &str = "warp";
+const WARP_SVC_BIN: &str = "/usr/bin/warp-svc";
+const SYSTEM_DBUS_BIN: &str = "/usr/bin/dbus-daemon";
+const SYSTEM_DBUS_CONF: &str = "/usr/share/dbus-1/system.conf";
+const SYSTEM_DBUS_DIR: &str = "/run/dbus";
+const SYSTEM_DBUS_SOCK: &str = "/run/dbus/system_bus_socket";
+const SYSTEM_DBUS_WAIT_TIMEOUT: Duration = Duration::from_secs(3);
+const ROOT_PATH_ENV: &str = "/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin";
 
 pub struct ManagedService {
     pub pid: u32,
@@ -308,6 +317,219 @@ fn start_service(
     }
 }
 
+struct WarpStartSpec<'a> {
+    warp_bin: &'a Path,
+    dbus_bin: &'a Path,
+    dbus_conf: &'a Path,
+    dbus_dir: &'a Path,
+    dbus_sock: &'a Path,
+    dbus_timeout: Duration,
+}
+
+fn ensure_dbus_machine_id_if_missing() {
+    let has_id = ["/var/lib/dbus/machine-id", "/etc/machine-id"]
+        .iter()
+        .any(|p| fs::read_to_string(p).is_ok_and(|s| !s.trim().is_empty()));
+    if !has_id && Path::new("/usr/bin/dbus-uuidgen").is_file() {
+        let _ = Command::new("/usr/bin/dbus-uuidgen")
+            .arg("--ensure")
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .status();
+    }
+}
+
+fn ensure_system_dbus(
+    st: &mut AgentState,
+    boot: &BootConfig,
+    state_dir: &Path,
+    spec: &WarpStartSpec<'_>,
+) -> Result<(), String> {
+    if UnixStream::connect(spec.dbus_sock).is_ok() {
+        return Ok(());
+    }
+
+    ensure_no_symlink_components(spec.dbus_dir)
+        .map_err(|e| format!("invalid system dbus dir {}: {e}", spec.dbus_dir.display()))?;
+    fs::create_dir_all(spec.dbus_dir)
+        .map_err(|e| format!("failed to create {}: {e}", spec.dbus_dir.display()))?;
+    fs::set_permissions(spec.dbus_dir, fs::Permissions::from_mode(0o755))
+        .map_err(|e| format!("failed to chmod {}: {e}", spec.dbus_dir.display()))?;
+    if unsafe { libc::geteuid() } == 0 {
+        let c_dir = cstr_path(spec.dbus_dir)
+            .map_err(|e| format!("invalid system dbus dir {}: {e}", spec.dbus_dir.display()))?;
+        if unsafe { libc::lchown(c_dir.as_ptr(), 0, 0) } != 0 {
+            let err = io::Error::last_os_error();
+            return Err(format!(
+                "failed to chown {} to 0:0: {err}",
+                spec.dbus_dir.display()
+            ));
+        }
+    }
+
+    if let Ok(meta) = fs::symlink_metadata(spec.dbus_sock)
+        && !meta.is_dir()
+    {
+        let _ = fs::remove_file(spec.dbus_sock);
+    }
+
+    if spec.dbus_conf == Path::new(SYSTEM_DBUS_CONF) {
+        ensure_dbus_machine_id_if_missing();
+    }
+
+    let dbus_log_pb = state_dir.join("system-dbus.log");
+    let (log_file, log_err) = open_log_pair(&dbus_log_pb, boot.uid, boot.gid).map_err(|e| {
+        format!(
+            "failed to open system dbus log {}: {e}",
+            dbus_log_pb.display()
+        )
+    })?;
+
+    let mut cmd = Command::new(spec.dbus_bin);
+    cmd.arg(format!("--config-file={}", spec.dbus_conf.display()))
+        .args(["--nopidfile", "--nofork"])
+        .env_clear()
+        .env("PATH", ROOT_PATH_ENV)
+        .stdin(Stdio::null())
+        .stdout(Stdio::from(log_file))
+        .stderr(Stdio::from(log_err));
+    detach_session(&mut cmd);
+
+    let (child, exit_rx) = child_reaper()
+        .spawn_registered(&mut cmd)
+        .map_err(|e| format!("failed to spawn system dbus-daemon: {e}"))?;
+    let dbus_pid = child.id();
+    drop(child);
+    st.helper_pids.push(dbus_pid);
+
+    let deadline = Instant::now() + spec.dbus_timeout;
+    loop {
+        if UnixStream::connect(spec.dbus_sock).is_ok() {
+            return Ok(());
+        }
+        child_reaper().reap_once();
+        match exit_rx.try_recv() {
+            Ok(code) => {
+                return Err(format!(
+                    "system dbus-daemon exited early with status {code} (check system-dbus.log)"
+                ));
+            }
+            Err(TryRecvError::Disconnected) => {
+                return Err(
+                    "system dbus-daemon exited unexpectedly before socket became ready (check system-dbus.log)"
+                        .into(),
+                );
+            }
+            Err(TryRecvError::Empty) => {}
+        }
+        if Instant::now() >= deadline {
+            signal_tree(dbus_pid, libc::SIGTERM);
+            return Err(format!(
+                "timed out waiting for system D-Bus socket {}",
+                spec.dbus_sock.display()
+            ));
+        }
+        thread::sleep(Duration::from_millis(50));
+    }
+}
+
+fn start_warp_service(st: &mut AgentState, boot: &BootConfig, state_dir: &Path) -> ServerMessage {
+    start_warp_service_with(
+        st,
+        boot,
+        state_dir,
+        &WarpStartSpec {
+            warp_bin: Path::new(WARP_SVC_BIN),
+            dbus_bin: Path::new(SYSTEM_DBUS_BIN),
+            dbus_conf: Path::new(SYSTEM_DBUS_CONF),
+            dbus_dir: Path::new(SYSTEM_DBUS_DIR),
+            dbus_sock: Path::new(SYSTEM_DBUS_SOCK),
+            dbus_timeout: SYSTEM_DBUS_WAIT_TIMEOUT,
+        },
+    )
+}
+
+/// Strictly hardcoded root-supervised `warp-svc` startup. Client-supplied argv,
+/// cwd, env, and log_path are intentionally ignored so arbitrary commands can
+/// never run as root.
+fn start_warp_service_with(
+    st: &mut AgentState,
+    boot: &BootConfig,
+    state_dir: &Path,
+    spec: &WarpStartSpec<'_>,
+) -> ServerMessage {
+    if let Some(existing) = st.services.get_mut(WARP_SERVICE_NAME)
+        && refresh_service(existing)
+    {
+        return service_reply(
+            WARP_SERVICE_NAME.into(),
+            true,
+            Some(existing.pid),
+            None,
+            None,
+        );
+    }
+
+    if !spec.warp_bin.is_file() {
+        return ServerMessage::Error {
+            message: format!(
+                "{} is not installed in this rootfs; run `sanpedro image build` and upgrade the jail",
+                spec.warp_bin.display()
+            ),
+        };
+    }
+
+    if let Err(message) = ensure_system_dbus(st, boot, state_dir, spec) {
+        return ServerMessage::Error { message };
+    }
+
+    let log_pb = state_dir.join("warp.log");
+    let (log_file, log_err) = match open_log_pair(&log_pb, boot.uid, boot.gid) {
+        Ok(pair) => pair,
+        Err(e) => {
+            return ServerMessage::Error {
+                message: format!("failed to open warp log {}: {e}", log_pb.display()),
+            };
+        }
+    };
+
+    let mut cmd = Command::new(spec.warp_bin);
+    cmd.current_dir("/")
+        .env_clear()
+        .env("PATH", ROOT_PATH_ENV)
+        .env("HOME", "/root")
+        .env(
+            "DBUS_SYSTEM_BUS_ADDRESS",
+            format!("unix:path={}", spec.dbus_sock.display()),
+        )
+        .stdin(Stdio::null())
+        .stdout(Stdio::from(log_file))
+        .stderr(Stdio::from(log_err));
+    detach_session(&mut cmd);
+
+    match child_reaper().spawn_registered(&mut cmd) {
+        Ok((child, exit_rx)) => {
+            let pid = child.id();
+            drop(child);
+            st.services.insert(
+                WARP_SERVICE_NAME.into(),
+                ManagedService {
+                    pid,
+                    port: None,
+                    log_path: log_pb,
+                    exit_rx,
+                    exited: false,
+                },
+            );
+            service_reply(WARP_SERVICE_NAME.into(), true, Some(pid), None, None)
+        }
+        Err(e) => ServerMessage::Error {
+            message: format!("failed to spawn '{}': {e}", spec.warp_bin.display()),
+        },
+    }
+}
+
 fn signal_tree(pid: u32, sig: i32) {
     // `kill(-1)` signals every process we can reach. Never do that, and never
     // signal pid 0 (our own process group).
@@ -384,6 +606,9 @@ pub fn handle_service(
             port,
         } => {
             let mut st = state.lock().unwrap();
+            if name == WARP_SERVICE_NAME {
+                return start_warp_service(&mut st, boot, state_dir);
+            }
             start_service(
                 &mut st,
                 boot,
@@ -433,7 +658,15 @@ pub fn handle_service(
                         Some(tail_file_lines(&log_path, tail_lines)),
                     )
                 }
-                None => service_reply(name, false, None, None, Some(String::new())),
+                None => {
+                    drop(st);
+                    let text = if name == WARP_SERVICE_NAME {
+                        tail_file_lines(&state_dir.join("warp.log"), tail_lines)
+                    } else {
+                        String::new()
+                    };
+                    service_reply(name, false, None, None, Some(text))
+                }
             }
         }
     }
@@ -600,6 +833,7 @@ mod tests {
             pipewire: false,
             socks5_proxy: false,
             notifications: false,
+            warp_enabled: false,
             fido2: false,
             opencode_port: None,
             title_prefix: "[test] ".into(),
@@ -719,5 +953,216 @@ mod tests {
             "tail escaped the 256KiB window"
         );
         assert!(bounded.len() <= LOG_TAIL_MAX_BYTES as usize + 1);
+    }
+
+    #[test]
+    fn warp_service_starts_with_existing_dbus_socket_and_stops_cleanly() {
+        let dir = tempfile::tempdir().unwrap();
+        let dbus_dir = dir.path().join("dbus");
+        fs::create_dir_all(&dbus_dir).unwrap();
+        let dbus_sock = dbus_dir.join("system_bus_socket");
+        let _listener = std::os::unix::net::UnixListener::bind(&dbus_sock).unwrap();
+
+        let fake_warp = dir.path().join("fake-warp-svc");
+        fs::write(&fake_warp, "#!/bin/sh\necho warp-started\nsleep 30\n").unwrap();
+        fs::set_permissions(&fake_warp, fs::Permissions::from_mode(0o755)).unwrap();
+
+        let state = Mutex::new(AgentState::new());
+        let boot = test_boot();
+        let reply = {
+            let mut st = state.lock().unwrap();
+            start_warp_service_with(
+                &mut st,
+                &boot,
+                dir.path(),
+                &WarpStartSpec {
+                    warp_bin: &fake_warp,
+                    dbus_bin: Path::new("/nonexistent/dbus-daemon"),
+                    dbus_conf: Path::new("/nonexistent/system.conf"),
+                    dbus_dir: &dbus_dir,
+                    dbus_sock: &dbus_sock,
+                    dbus_timeout: Duration::from_secs(2),
+                },
+            )
+        };
+        let pid = match reply {
+            ServerMessage::ServiceReply {
+                name,
+                running: true,
+                pid: Some(pid),
+                ..
+            } => {
+                assert_eq!(name, WARP_SERVICE_NAME);
+                pid
+            }
+            other => panic!("expected running warp service reply, got {other:?}"),
+        };
+        // No dbus-daemon should have been spawned because socket was already listening.
+        assert!(state.lock().unwrap().helper_pids.is_empty());
+
+        // Starting again while running returns the existing PID without respawning.
+        let again = {
+            let mut st = state.lock().unwrap();
+            start_warp_service_with(
+                &mut st,
+                &boot,
+                dir.path(),
+                &WarpStartSpec {
+                    warp_bin: &fake_warp,
+                    dbus_bin: Path::new("/nonexistent/dbus-daemon"),
+                    dbus_conf: Path::new("/nonexistent/system.conf"),
+                    dbus_dir: &dbus_dir,
+                    dbus_sock: &dbus_sock,
+                    dbus_timeout: Duration::from_secs(2),
+                },
+            )
+        };
+        assert!(matches!(
+            again,
+            ServerMessage::ServiceReply {
+                running: true,
+                pid: Some(p),
+                ..
+            } if p == pid
+        ));
+
+        let log_deadline = Instant::now() + Duration::from_secs(2);
+        let mut log_contents = String::new();
+        while Instant::now() < log_deadline {
+            log_contents = fs::read_to_string(dir.path().join("warp.log")).unwrap_or_default();
+            if log_contents.contains("warp-started") {
+                break;
+            }
+            thread::sleep(Duration::from_millis(20));
+        }
+        assert!(
+            log_contents.contains("warp-started"),
+            "unexpected warp.log: {log_contents:?}"
+        );
+
+        let stopped = stop_service(&state, WARP_SERVICE_NAME.into());
+        assert!(matches!(
+            stopped,
+            ServerMessage::ServiceReply { running: false, .. }
+        ));
+    }
+
+    #[test]
+    fn warp_service_spawns_system_dbus_helper_when_socket_absent() {
+        let dir = tempfile::tempdir().unwrap();
+        let dbus_dir = dir.path().join("run-dbus");
+        let dbus_sock = dbus_dir.join("system_bus_socket");
+        let dbus_conf = dir.path().join("system.conf");
+        fs::write(&dbus_conf, "").unwrap();
+
+        let fake_dbus = dir.path().join("fake-dbus");
+        fs::write(
+            &fake_dbus,
+            format!(
+                "#!/bin/sh\necho dbus-args:$*\nexec python3 -c 'import socket,time; s=socket.socket(socket.AF_UNIX); s.bind({:?}); s.listen(4); time.sleep(30)'\n",
+                dbus_sock.to_string_lossy()
+            ),
+        )
+        .unwrap();
+        fs::set_permissions(&fake_dbus, fs::Permissions::from_mode(0o755)).unwrap();
+
+        let fake_warp = dir.path().join("fake-warp-svc");
+        fs::write(&fake_warp, "#!/bin/sh\necho warp-ok\nsleep 30\n").unwrap();
+        fs::set_permissions(&fake_warp, fs::Permissions::from_mode(0o755)).unwrap();
+
+        let state = Mutex::new(AgentState::new());
+        let boot = test_boot();
+        let reply = {
+            let mut st = state.lock().unwrap();
+            start_warp_service_with(
+                &mut st,
+                &boot,
+                dir.path(),
+                &WarpStartSpec {
+                    warp_bin: &fake_warp,
+                    dbus_bin: &fake_dbus,
+                    dbus_conf: &dbus_conf,
+                    dbus_dir: &dbus_dir,
+                    dbus_sock: &dbus_sock,
+                    dbus_timeout: Duration::from_secs(3),
+                },
+            )
+        };
+        assert!(
+            matches!(
+                reply,
+                ServerMessage::ServiceReply {
+                    running: true,
+                    pid: Some(_),
+                    ..
+                }
+            ),
+            "expected warp to start after dbus helper bound socket, got {reply:?}"
+        );
+        assert_eq!(state.lock().unwrap().helper_pids.len(), 1);
+        assert_eq!(
+            fs::metadata(&dbus_dir).unwrap().permissions().mode() & 0o777,
+            0o755
+        );
+
+        let dbus_log = fs::read_to_string(dir.path().join("system-dbus.log")).unwrap();
+        assert!(dbus_log.contains("--nopidfile"));
+        assert!(dbus_log.contains("--nofork"));
+
+        // Clean up both warp and helper dbus-daemon via shutdown in test mode.
+        handle_shutdown(&state, 1000, true);
+    }
+
+    #[test]
+    fn warp_service_ignores_client_argv_and_tails_existing_warp_log() {
+        let dir = tempfile::tempdir().unwrap();
+        fs::write(dir.path().join("warp.log"), "line1\nline2\n").unwrap();
+
+        let state = Mutex::new(AgentState::new());
+        let boot = test_boot();
+        let logs_reply = handle_service(
+            &state,
+            &boot,
+            dir.path(),
+            dir.path(),
+            WARP_SERVICE_NAME.into(),
+            ServiceAction::Logs { tail_lines: 10 },
+        );
+        assert_eq!(
+            logs_reply,
+            ServerMessage::ServiceReply {
+                name: WARP_SERVICE_NAME.into(),
+                running: false,
+                pid: None,
+                port: None,
+                logs: Some("line1\nline2\n".into()),
+            }
+        );
+
+        // Client-supplied arbitrary argv/log_path must never be executed for "warp".
+        let sentinel = dir.path().join("pwned");
+        let start_reply = handle_service(
+            &state,
+            &boot,
+            dir.path(),
+            dir.path(),
+            WARP_SERVICE_NAME.into(),
+            ServiceAction::Start {
+                argv: vec![
+                    "/bin/sh".into(),
+                    "-c".into(),
+                    format!("touch {}", sentinel.display()),
+                ],
+                cwd: "/tmp".into(),
+                env: BTreeMap::new(),
+                log_path: "/etc/shadow".into(),
+                port: None,
+            },
+        );
+        assert!(!sentinel.exists(), "client argv executed for warp service!");
+        // On a host without /usr/bin/warp-svc, this fails with an error rather than running client argv.
+        if !Path::new(WARP_SVC_BIN).is_file() {
+            assert!(matches!(start_reply, ServerMessage::Error { .. }));
+        }
     }
 }

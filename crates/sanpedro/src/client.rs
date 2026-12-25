@@ -309,11 +309,23 @@ impl AgentClient {
     /// Run a non-interactive command inside the guest without forwarding host
     /// stdin/stdout, returning its exit code and captured stderr.
     pub fn exec_quiet(
-        mut self,
+        self,
         argv: Vec<String>,
         cwd: Option<String>,
         env: BTreeMap<String, String>,
     ) -> Result<(i32, String)> {
+        let (code, _stdout, stderr) = self.exec_capture(argv, cwd, env)?;
+        Ok((code, stderr))
+    }
+
+    /// Run a non-interactive command inside the guest without touching host
+    /// stdin/stdout, returning `(exit_code, stdout, stderr)`.
+    pub fn exec_capture(
+        mut self,
+        argv: Vec<String>,
+        cwd: Option<String>,
+        env: BTreeMap<String, String>,
+    ) -> Result<(i32, String, String)> {
         write_frame(
             &mut self.writer,
             &ClientMessage::Exec {
@@ -325,11 +337,15 @@ impl AgentClient {
         )?;
         write_frame(&mut self.writer, &ClientMessage::StdinEof)?;
 
+        let mut stdout = Vec::new();
         let mut stderr = Vec::new();
         let mut exit_code: Option<i32> = None;
         while let Some(msg) = read_frame::<_, ServerMessage>(&mut self.reader)? {
             match msg {
-                ServerMessage::Stdout { .. } => {}
+                ServerMessage::Stdout { data_b64 } => {
+                    let bytes = decode_b64(&data_b64)?;
+                    stdout.extend_from_slice(&bytes);
+                }
                 ServerMessage::Stderr { data_b64 } => {
                     let bytes = decode_b64(&data_b64)?;
                     stderr.extend_from_slice(&bytes);
@@ -346,7 +362,11 @@ impl AgentClient {
         }
         let exit_code =
             exit_code.context("guest agent disconnected before reporting process exit")?;
-        Ok((exit_code, String::from_utf8_lossy(&stderr).into_owned()))
+        Ok((
+            exit_code,
+            String::from_utf8_lossy(&stdout).into_owned(),
+            String::from_utf8_lossy(&stderr).into_owned(),
+        ))
     }
 
     pub fn exec_piped(

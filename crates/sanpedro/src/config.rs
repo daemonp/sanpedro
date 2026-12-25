@@ -40,6 +40,8 @@ pub enum ConfigError {
     InvalidNetworkConfig(String),
     #[error("invalid proxy config: {0}")]
     InvalidProxyConfig(String),
+    #[error("invalid warp config: {0}")]
+    InvalidWarpConfig(String),
     #[error("failed to read randomness: {0}")]
     Random(String),
 }
@@ -258,6 +260,15 @@ impl Default for ProxyConfig {
     }
 }
 
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
+pub struct WarpConfig {
+    #[serde(default)]
+    pub enabled: bool,
+    #[serde(default)]
+    pub autostart: bool,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct NotificationsConfig {
@@ -286,6 +297,8 @@ pub struct ProjectConfig {
     pub ssh: SshConfig,
     pub proxy: ProxyConfig,
     pub notifications: NotificationsConfig,
+    #[serde(default)]
+    pub warp: WarpConfig,
     pub window: WindowConfig,
     pub yubikey: YubiKeyConfig,
     pub network: NetworkConfig,
@@ -319,6 +332,8 @@ struct RawProjectConfig {
     #[serde(default)]
     notifications: NotificationsConfig,
     #[serde(default)]
+    warp: WarpConfig,
+    #[serde(default)]
     window: WindowConfig,
     #[serde(default)]
     yubikey: YubiKeyConfig,
@@ -339,6 +354,7 @@ impl TryFrom<RawProjectConfig> for ProjectConfig {
             raw.proxy.username = "sanpedro".to_string();
         }
         validate_proxy_config(&raw.proxy)?;
+        validate_warp_config(&raw.warp, raw.net)?;
         let class = if raw.window.class.is_empty() {
             format!("sanpedro-{}", raw.name)
         } else {
@@ -362,6 +378,7 @@ impl TryFrom<RawProjectConfig> for ProjectConfig {
             ssh: raw.ssh,
             proxy: raw.proxy,
             notifications: raw.notifications,
+            warp: raw.warp,
             window: WindowConfig {
                 class,
                 title_prefix,
@@ -463,6 +480,7 @@ pub fn load_project_config(path: &Path) -> Result<ProjectConfig, ConfigError> {
     validate_project_name(&proj.name)?;
     validate_network_config(&proj.network)?;
     validate_proxy_config(&proj.proxy)?;
+    validate_warp_config(&proj.warp, proj.net)?;
     let home = host_home_dir();
     validate_workspace_path(&proj.workspace_path, &home)?;
     for m in &proj.mounts {
@@ -739,6 +757,20 @@ pub fn validate_proxy_config(proxy: &ProxyConfig) -> Result<(), ConfigError> {
     if !proxy.password.is_empty() && proxy.username.is_empty() {
         return Err(ConfigError::InvalidProxyConfig(
             "username must be non-empty when password is set".into(),
+        ));
+    }
+    Ok(())
+}
+
+pub fn validate_warp_config(warp: &WarpConfig, net: NetMode) -> Result<(), ConfigError> {
+    if warp.autostart && !warp.enabled {
+        return Err(ConfigError::InvalidWarpConfig(
+            "warp.autostart = true requires warp.enabled = true".into(),
+        ));
+    }
+    if warp.enabled && net != NetMode::Passt {
+        return Err(ConfigError::InvalidWarpConfig(
+            "Cloudflare WARP requires net = \"passt\" (for TUN, WireGuard, and nftables); set `net = \"passt\"` in project.toml".into(),
         ));
     }
     Ok(())
@@ -1528,6 +1560,7 @@ password = "deadbeef"
             ssh: SshConfig::default(),
             proxy: ProxyConfig::default(),
             notifications: NotificationsConfig { enabled: false },
+            warp: WarpConfig::default(),
             window: WindowConfig {
                 class: "custom-class".into(),
                 title_prefix: "custom ".into(),
@@ -1896,5 +1929,71 @@ password = "pw"
 rate_limit = 5
 "#;
         assert!(toml::from_str::<ProjectConfig>(bad).is_err());
+    }
+
+    #[test]
+    fn warp_config_defaults_and_validation() {
+        let legacy = r#"
+name = "acme"
+[opencode]
+port = 4101
+password = "pw"
+"#;
+        let proj: ProjectConfig = toml::from_str(legacy).unwrap();
+        assert_eq!(proj.warp, WarpConfig::default());
+        assert!(!proj.warp.enabled);
+        assert!(!proj.warp.autostart);
+
+        let valid = r#"
+name = "acme"
+net = "passt"
+[opencode]
+port = 4101
+password = "pw"
+[warp]
+enabled = true
+autostart = true
+"#;
+        let proj: ProjectConfig = toml::from_str(valid).unwrap();
+        assert!(proj.warp.enabled);
+        assert!(proj.warp.autostart);
+
+        // WARP under net = "tsi" is rejected.
+        let tsi_warp = r#"
+name = "acme"
+net = "tsi"
+[opencode]
+port = 4101
+password = "pw"
+[warp]
+enabled = true
+"#;
+        assert!(toml::from_str::<ProjectConfig>(tsi_warp).is_err());
+
+        // autostart = true without enabled = true is rejected.
+        let autostart_without_enabled = r#"
+name = "acme"
+net = "passt"
+[opencode]
+port = 4101
+password = "pw"
+[warp]
+enabled = false
+autostart = true
+"#;
+        assert!(toml::from_str::<ProjectConfig>(autostart_without_enabled).is_err());
+
+        // Unknown field under [warp] is rejected.
+        let unknown_warp = r#"
+name = "acme"
+net = "passt"
+[opencode]
+port = 4101
+password = "pw"
+[warp]
+enabled = true
+bogus = 1
+"#;
+        assert!(toml::from_str::<ProjectConfig>(unknown_warp).is_err());
     }
 }

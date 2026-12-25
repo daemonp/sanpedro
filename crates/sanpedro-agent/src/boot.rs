@@ -618,6 +618,70 @@ pub fn setup_runtime_dir(uid: u32, gid: u32) -> io::Result<PathBuf> {
     Ok(runtime_dir)
 }
 
+/// Persist Cloudflare WARP state (`/var/lib/cloudflare-warp`) under the
+/// persistent `home/` virtiofs mount (`/home/sanpedro/.local/state/sanpedro/warp`)
+/// so registration, Zero Trust org enrollment, and device identity survive
+/// `sanpedro <jail> upgrade`.
+pub fn setup_warp_state(uid: u32, gid: u32) -> io::Result<()> {
+    setup_warp_state_at(
+        Path::new("/var/lib/cloudflare-warp"),
+        Path::new("/home/sanpedro/.local/state/sanpedro/warp"),
+        uid,
+        gid,
+    )
+}
+
+fn setup_warp_state_at(
+    warp_link: &Path,
+    persistent_dir: &Path,
+    uid: u32,
+    gid: u32,
+) -> io::Result<()> {
+    ensure_no_symlink_components(persistent_dir)?;
+    let created_dir = fs::symlink_metadata(persistent_dir).is_err();
+    fs::create_dir_all(persistent_dir)?;
+    ensure_no_symlink_components(persistent_dir)?;
+    if created_dir {
+        fs::set_permissions(persistent_dir, fs::Permissions::from_mode(0o755))?;
+        let _ = lchown_path(persistent_dir, uid, gid);
+    }
+
+    if let Some(parent) = warp_link.parent()
+        && !parent.as_os_str().is_empty()
+    {
+        ensure_no_symlink_components(parent)?;
+        fs::create_dir_all(parent)?;
+    }
+
+    match fs::symlink_metadata(warp_link) {
+        Ok(meta) if meta.file_type().is_symlink() => {
+            if fs::read_link(warp_link)? == persistent_dir {
+                return Ok(());
+            }
+            fs::remove_file(warp_link)?;
+        }
+        Ok(meta) if meta.is_dir() => {
+            if fs::read_dir(warp_link)?.next().is_some() {
+                return Err(io::Error::other(format!(
+                    "refusing to replace non-empty directory {}",
+                    warp_link.display()
+                )));
+            }
+            fs::remove_dir(warp_link)?;
+        }
+        Ok(_) => {
+            return Err(io::Error::other(format!(
+                "refusing to replace non-directory, non-symlink path {}",
+                warp_link.display()
+            )));
+        }
+        Err(err) if err.kind() == io::ErrorKind::NotFound => {}
+        Err(err) => return Err(err),
+    }
+
+    std::os::unix::fs::symlink(persistent_dir, warp_link)
+}
+
 fn parse_supplementary_groups(
     passwd_contents: &str,
     group_contents: &str,
@@ -1584,5 +1648,49 @@ sanpedro:x:1000:sanpedro
         )
         .unwrap();
         assert!(!other.exists());
+    }
+
+    #[test]
+    fn setup_warp_state_symlinks_empty_or_missing_and_rejects_non_empty_or_symlink_state() {
+        let dir = tempfile::tempdir().unwrap();
+        let uid = unsafe { libc::getuid() };
+        let gid = unsafe { libc::getgid() };
+
+        // Replaces an empty directory with symlink to persistent state dir.
+        let warp_link = dir.path().join("var/lib/cloudflare-warp");
+        let persistent = dir.path().join("home/.local/state/sanpedro/warp");
+        fs::create_dir_all(&warp_link).unwrap();
+        setup_warp_state_at(&warp_link, &persistent, uid, gid).unwrap();
+        assert!(persistent.is_dir());
+        assert_eq!(fs::read_link(&warp_link).unwrap(), persistent);
+
+        // Idempotent when already pointing to persistent state dir.
+        setup_warp_state_at(&warp_link, &persistent, uid, gid).unwrap();
+        assert_eq!(fs::read_link(&warp_link).unwrap(), persistent);
+
+        // Replaces an existing symlink pointing elsewhere.
+        let other = dir.path().join("other");
+        fs::remove_file(&warp_link).unwrap();
+        std::os::unix::fs::symlink(&other, &warp_link).unwrap();
+        setup_warp_state_at(&warp_link, &persistent, uid, gid).unwrap();
+        assert_eq!(fs::read_link(&warp_link).unwrap(), persistent);
+
+        // Refuses to replace a non-empty directory.
+        let populated = dir.path().join("var2/lib/cloudflare-warp");
+        fs::create_dir_all(&populated).unwrap();
+        fs::write(populated.join("reg.json"), "{}").unwrap();
+        let persistent2 = dir.path().join("home2/.local/state/sanpedro/warp");
+        assert!(setup_warp_state_at(&populated, &persistent2, uid, gid).is_err());
+        assert!(populated.join("reg.json").is_file());
+
+        // Refuses when persistent state path contains a symlink component.
+        let outside = dir.path().join("outside");
+        fs::create_dir_all(&outside).unwrap();
+        let evil_parent = dir.path().join("home3/.local/state/sanpedro");
+        fs::create_dir_all(evil_parent.parent().unwrap()).unwrap();
+        std::os::unix::fs::symlink(&outside, &evil_parent).unwrap();
+        let warp_link3 = dir.path().join("var3/lib/cloudflare-warp");
+        assert!(setup_warp_state_at(&warp_link3, &evil_parent.join("warp"), uid, gid).is_err());
+        assert!(!outside.join("warp").exists());
     }
 }

@@ -3,7 +3,8 @@ use sanpedro_agent::boot::{
     seed_default_chromium_flags, seed_default_opencode_config,
     seed_default_opencode_service_config, seed_default_shell_config, seed_default_starship_config,
     setup_device_permissions, setup_guest_network, setup_hostname, setup_loopback,
-    setup_resolv_conf_for_net, setup_runtime_dir, start_guest_audio, start_session_dbus,
+    setup_resolv_conf_for_net, setup_runtime_dir, setup_warp_state, start_guest_audio,
+    start_session_dbus,
 };
 use sanpedro_agent::display::start_display_bridge;
 use sanpedro_agent::fido::start_fido_uhid_bridge;
@@ -110,6 +111,12 @@ fn main() {
             std::process::exit(1);
         }
     };
+
+    if (cfg.warp_enabled || Path::new("/usr/bin/warp-svc").is_file())
+        && let Err(e) = setup_warp_state(cfg.uid, cfg.gid)
+    {
+        eprintln!("[sanpedro-agent] warp state setup warning: {e}");
+    }
 
     let dbus_pid = match start_session_dbus(&runtime_dir, cfg.uid, cfg.gid) {
         Ok(child) => Some(child.id()),

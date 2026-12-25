@@ -697,6 +697,7 @@ pub fn run_krun_in_userns(
         pipewire: proj.pipewire,
         socks5_proxy: proxy_enabled,
         notifications: notifications_enabled,
+        warp_enabled: proj.warp.enabled,
         title_prefix: proj.window.title_prefix.clone(),
         nameservers,
         env: proj.env.clone(),
@@ -1016,6 +1017,12 @@ pub fn start_vm(
             {
                 eprintln!("warning: sshd autostart failed: {err}");
             }
+            if proj.warp.enabled
+                && proj.warp.autostart
+                && let Err(err) = crate::warp::start_warp_service(proj, paths)
+            {
+                eprintln!("warning: warp autostart failed: {err}");
+            }
             return Ok(());
         }
         thread::sleep(Duration::from_millis(100));
@@ -1160,6 +1167,7 @@ mod tests {
             ssh: crate::config::SshConfig::default(),
             proxy: crate::config::ProxyConfig::default(),
             notifications: crate::config::NotificationsConfig::default(),
+            warp: crate::config::WarpConfig::default(),
             window: WindowConfig {
                 class: "sanpedro-acme".into(),
                 title_prefix: "[acme] ".into(),
