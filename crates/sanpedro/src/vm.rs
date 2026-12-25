@@ -860,7 +860,7 @@ pub fn start_vm(
             return Ok(());
         }
         bail!(
-            "project '{}' lockfile is held but agent.sock is unreachable; try `sanpedro stop {} --force`",
+            "project '{}' lockfile is held but agent.sock is unreachable; try `sanpedro {} stop --force`",
             proj.name,
             proj.name
         );

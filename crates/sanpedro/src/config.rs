@@ -28,6 +28,8 @@ pub enum ConfigError {
     TomlWrite(#[from] toml::ser::Error),
     #[error("invalid project name '{0}': must match ^[a-z0-9][a-z0-9-]{{0,31}}$")]
     InvalidProjectName(String),
+    #[error("invalid jail name '{0}': conflicts with a reserved global sanpedro command")]
+    ReservedProjectName(String),
     #[error(
         "forbidden mount host '{host}': refusing to mount credential/state directory wholesale ({reason})"
     )]
@@ -467,6 +469,27 @@ fn create_private_temp(
     Err(ConfigError::Io { path, source })
 }
 
+/// Top-level global command names that cannot be used as jail names because
+/// `sanpedro <jail> [command]` shares the first positional namespace.
+pub const RESERVED_JAIL_NAMES: &[&str] = &[
+    "init",
+    "new",
+    "list",
+    "ls",
+    "status",
+    "doctor",
+    "image",
+    "kernel",
+    "gc",
+    "completions",
+    "help",
+    "version",
+];
+
+pub fn is_reserved_jail_name(name: &str) -> bool {
+    RESERVED_JAIL_NAMES.contains(&name)
+}
+
 pub fn validate_project_name(name: &str) -> Result<(), ConfigError> {
     let bytes = name.as_bytes();
     if bytes.is_empty() || bytes.len() > 32 {
@@ -480,6 +503,9 @@ pub fn validate_project_name(name: &str) -> Result<(), ConfigError> {
         .all(|b| matches!(b, b'a'..=b'z' | b'0'..=b'9' | b'-'))
     {
         return Err(ConfigError::InvalidProjectName(name.into()));
+    }
+    if is_reserved_jail_name(name) {
+        return Err(ConfigError::ReservedProjectName(name.into()));
     }
     Ok(())
 }

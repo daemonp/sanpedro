@@ -197,8 +197,8 @@ cleanup() {
         return 0
     fi
     for name in "${CREATED_PROJECTS[@]}"; do
-        "${SANPEDRO}" stop "${name}" --force >/dev/null 2>&1 || true
-        "${SANPEDRO}" rm "${name}" --yes >/dev/null 2>&1 || true
+        "${SANPEDRO}" "${name}" stop --force >/dev/null 2>&1 || true
+        "${SANPEDRO}" "${name}" rm --yes >/dev/null 2>&1 || true
     done
 }
 
@@ -255,7 +255,7 @@ for cmd in \
     "rust-analyzer --version" \
     "clang --version"; do
     echo "  checking: ${cmd}"
-    "${SANPEDRO}" exec "${TEST_A}" -- /bin/bash -lc "${cmd}"
+    "${SANPEDRO}" "${TEST_A}" exec -- /bin/bash -lc "${cmd}"
 done
 
 echo "=== 4. Verify RO mount and home isolation between ${TEST_A} and ${TEST_B} ==="
@@ -267,32 +267,32 @@ mount_host_path="$(expand_tilde "${mount_host}")"
 guest_q="$(printf '%q' "${mount_guest}")"
 echo "  checking RO mount host=${mount_host_path} guest=${mount_guest}"
 if [[ -d "${mount_host_path}" ]]; then
-    "${SANPEDRO}" exec "${TEST_A}" -- /bin/bash -lc "test -d ${guest_q}"
-    if "${SANPEDRO}" exec "${TEST_A}" -- /bin/bash -lc "touch ${guest_q}/.sanpedro-ro-probe" 2>/dev/null; then
+    "${SANPEDRO}" "${TEST_A}" exec -- /bin/bash -lc "test -d ${guest_q}"
+    if "${SANPEDRO}" "${TEST_A}" exec -- /bin/bash -lc "touch ${guest_q}/.sanpedro-ro-probe" 2>/dev/null; then
         rm -f "${mount_host_path}/.sanpedro-ro-probe" || true
         fail "${mount_guest} was writable inside ${TEST_A}"
     fi
 elif [[ -f "${mount_host_path}" ]]; then
-    "${SANPEDRO}" exec "${TEST_A}" -- /bin/bash -lc "test -f ${guest_q}"
-    if "${SANPEDRO}" exec "${TEST_A}" -- /bin/bash -lc "echo sanpedro-ro-probe >> ${guest_q}" 2>/dev/null; then
+    "${SANPEDRO}" "${TEST_A}" exec -- /bin/bash -lc "test -f ${guest_q}"
+    if "${SANPEDRO}" "${TEST_A}" exec -- /bin/bash -lc "echo sanpedro-ro-probe >> ${guest_q}" 2>/dev/null; then
         fail "${mount_guest} was writable inside ${TEST_A}"
     fi
 else
     fail "RO mount host path is neither a file nor a directory: ${mount_host_path}"
 fi
 
-"${SANPEDRO}" exec "${TEST_A}" -- /bin/bash -lc 'echo secret-a > "$HOME/.isolation-probe"'
-"${SANPEDRO}" exec "${TEST_A}" -- /bin/bash -lc 'grep -qx secret-a "$HOME/.isolation-probe"'
-"${SANPEDRO}" exec "${TEST_B}" -- /bin/bash -lc 'true'
-if "${SANPEDRO}" exec "${TEST_B}" -- /bin/bash -lc 'test -e "$HOME/.isolation-probe"' 2>/dev/null; then
+"${SANPEDRO}" "${TEST_A}" exec -- /bin/bash -lc 'echo secret-a > "$HOME/.isolation-probe"'
+"${SANPEDRO}" "${TEST_A}" exec -- /bin/bash -lc 'grep -qx secret-a "$HOME/.isolation-probe"'
+"${SANPEDRO}" "${TEST_B}" exec -- /bin/bash -lc 'true'
+if "${SANPEDRO}" "${TEST_B}" exec -- /bin/bash -lc 'test -e "$HOME/.isolation-probe"' 2>/dev/null; then
     fail "${TEST_A} home marker leaked into ${TEST_B}"
 fi
 echo "  ${TEST_A} home marker is not visible in ${TEST_B}"
 
 echo "=== 5. Verify headless opencode serve on distinct authenticated ports ==="
 command -v curl >/dev/null 2>&1 || fail "curl is required to probe opencode"
-"${SANPEDRO}" opencode "${TEST_A}" start
-"${SANPEDRO}" opencode "${TEST_B}" start
+"${SANPEDRO}" "${TEST_A}" opencode start
+"${SANPEDRO}" "${TEST_B}" opencode start
 
 PROJ_A="${DATA_DIR}/projects/${TEST_A}/project.toml"
 PROJ_B="${DATA_DIR}/projects/${TEST_B}/project.toml"
@@ -338,7 +338,7 @@ WINDOW_CLASS="$(read_project_field "${PROJ_A}" class 2>/dev/null || true)"
 WINDOW_CLASS="${WINDOW_CLASS:-sanpedro-${TEST_A}}"
 if [[ -n "${HYPRLAND_INSTANCE_SIGNATURE:-}" ]] && command -v hyprctl >/dev/null 2>&1; then
     command -v jq >/dev/null 2>&1 || fail "jq is required to inspect hyprctl clients"
-    "${SANPEDRO}" chrome "${TEST_A}" https://example.com
+    "${SANPEDRO}" "${TEST_A}" chrome https://example.com
     FOUND_WINDOW=0
     for _ in $(seq 1 20); do
         if hyprctl clients -j | jq -e --arg class "${WINDOW_CLASS}" '.[] | select(.class == $class or .initialClass == $class)' >/dev/null 2>&1; then
@@ -355,12 +355,14 @@ fi
 
 echo "=== 7. Verify clean stop and socket/PID/lockfile cleanup ==="
 command -v flock >/dev/null 2>&1 || fail "flock is required to prove vm.lock is reusable"
-"${SANPEDRO}" stop "${TEST_A}"
-"${SANPEDRO}" stop "${TEST_B}"
+"${SANPEDRO}" "${TEST_A}" stop
+"${SANPEDRO}" "${TEST_B}" stop
 for project in "${TEST_A}" "${TEST_B}"; do
     run_dir="${DATA_DIR}/projects/${project}/run"
     [[ ! -e "${run_dir}/agent.sock" ]] || fail "stale agent.sock in ${project}"
     [[ ! -e "${run_dir}/waypipe.sock" ]] || fail "stale waypipe.sock in ${project}"
+    [[ ! -e "${run_dir}/fido.sock" ]] || fail "stale fido.sock in ${project}"
+    [[ ! -e "${run_dir}/passt.sock" ]] || fail "stale passt.sock in ${project}"
     [[ ! -e "${run_dir}/vm.pid" ]] || fail "stale vm.pid in ${project}"
     [[ -f "${run_dir}/vm.lock" ]] || fail "vm.lock missing in ${project}; flock must keep the same inode"
     flock -n "${run_dir}/vm.lock" true || fail "vm.lock in ${project} is not reusable"

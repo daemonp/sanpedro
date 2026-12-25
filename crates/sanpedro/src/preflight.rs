@@ -211,7 +211,7 @@ fn preflight_check_impl(
 ) -> Result<PreflightPlan> {
     if !paths.rootfs.is_dir() {
         bail!(
-            "project rootfs {} does not exist; run `sanpedro init {}` or `sanpedro upgrade {}`",
+            "project rootfs {} does not exist; run `sanpedro init {}` or `sanpedro {} upgrade`",
             paths.rootfs.display(),
             proj.name,
             proj.name
@@ -219,7 +219,7 @@ fn preflight_check_impl(
     }
     if !paths.rootfs.join("init.sanpedro").is_file() {
         bail!(
-            "guest agent {}/init.sanpedro is missing; rebuild base image with `sanpedro image build` and run `sanpedro upgrade {}`",
+            "guest agent {}/init.sanpedro is missing; rebuild base image with `sanpedro image build` and run `sanpedro {} upgrade`",
             paths.rootfs.display(),
             proj.name
         );
