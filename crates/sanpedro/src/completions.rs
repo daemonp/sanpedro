@@ -33,6 +33,7 @@ const GLOBAL_COMMANDS: &[(&str, &str)] = &[
 const JAIL_COMMANDS: &[(&str, &str)] = &[
     ("shell", "Open an interactive PTY shell in /workspace"),
     ("exec", "Execute a command inside the jail"),
+    ("ssh", "Connect via host ssh or manage guest sshd"),
     ("start", "Boot the jail (detached by default)"),
     ("stop", "Gracefully shut down the jail"),
     ("restart", "Restart a running jail"),
@@ -64,6 +65,7 @@ const LOG_STREAMS: &[(&str, &str)] = &[
     ("wireplumber", "Guest WirePlumber session manager log"),
     ("pipewire-pulse", "Guest PipeWire PulseAudio bridge log"),
     ("opencode", "Guest headless opencode serve log"),
+    ("sshd", "Guest sshd daemon log"),
     ("chromium", "Guest Chromium stdout/stderr log"),
     ("ghostty", "Guest Ghostty stdout/stderr log"),
     ("opencode-desktop", "Guest OpenCode Desktop log"),
@@ -97,6 +99,20 @@ const DESKTOP_SUBCOMMANDS: &[(&str, &str)] = &[
         "Install host ~/.local/share/applications launchers",
     ),
     ("remove", "Remove host .desktop launchers for this jail"),
+];
+
+const SSH_SUBCOMMANDS: &[(&str, &str)] = &[
+    ("start", "Start the guest sshd service"),
+    ("stop", "Stop the guest sshd service"),
+    ("status", "Show guest sshd status and port"),
+    ("logs", "Print recent sshd logs"),
+    ("config", "Print a ~/.ssh/config Host block for this jail"),
+    (
+        "key-add",
+        "Authorize an SSH public key (.pub path or raw key)",
+    ),
+    ("key-list", "List authorized SSH public keys"),
+    ("key-rm", "Remove an authorized SSH public key"),
 ];
 
 /// Print the shell hook that delegates tab completion dynamically back to
@@ -174,6 +190,11 @@ fn complete_flags(words: &[String], cur: &str) -> Vec<Candidate> {
             ("--cpus", "Number of vCPUs"),
             ("--ram", "RAM in MiB"),
             ("--mount", "Extra mount (HOST:GUEST[:ro|rw])"),
+            ("--ssh", "Enable opt-in guest sshd on boot"),
+            (
+                "--ssh-key",
+                "Authorize an initial SSH public key (.pub path or raw key)",
+            ),
         ],
         ("ls" | "list" | "status" | "doctor", _, _) => {
             &[("--json", "Output machine-readable JSON")]
@@ -324,6 +345,7 @@ pub fn complete_words(global: &GlobalConfig, cword: usize, words: &[String]) -> 
             filter_prefix(pairs_to_candidates(AUTOSTART_TARGETS), cur)
         }
         ("desktop", 3) => filter_prefix(pairs_to_candidates(DESKTOP_SUBCOMMANDS), cur),
+        ("ssh", 3) => filter_prefix(pairs_to_candidates(SSH_SUBCOMMANDS), cur),
         _ => Vec::new(),
     }
 }

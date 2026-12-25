@@ -149,6 +149,7 @@ pub fn resolve_net_backend(proj: &ProjectConfig) -> NetBackend {
         NetMode::Passt => {
             let net = &proj.network;
             let mut tcp_forwards = net.tcp_forwards.clone();
+            let ipv6_loopback = net.ipv6 && has_loopback_ipv6();
             let port = proj.opencode.port;
             if port > 0
                 && !tcp_forwards
@@ -156,8 +157,20 @@ pub fn resolve_net_backend(proj: &ProjectConfig) -> NetBackend {
                     .any(|spec| forward_targets_port(spec, port))
             {
                 tcp_forwards.push(format!("127.0.0.1/{port}:{port}"));
-                if net.ipv6 && has_loopback_ipv6() {
+                if ipv6_loopback {
                     tcp_forwards.push(format!("::1/{port}:{port}"));
+                }
+            }
+            if proj.ssh.enabled
+                && proj.ssh.port > 0
+                && !tcp_forwards
+                    .iter()
+                    .any(|spec| forward_targets_port(spec, proj.ssh.port))
+            {
+                let ssh_port = proj.ssh.port;
+                tcp_forwards.push(format!("127.0.0.1/{ssh_port}:{ssh_port}"));
+                if ipv6_loopback {
+                    tcp_forwards.push(format!("::1/{ssh_port}:{ssh_port}"));
                 }
             }
             NetBackend::Passt {
@@ -408,6 +421,7 @@ mod tests {
                 port: 4101,
                 password: "pw".into(),
             },
+            ssh: crate::config::SshConfig::default(),
             window: WindowConfig {
                 class: "sanpedro-acme".into(),
                 title_prefix: "[acme] ".into(),
@@ -585,6 +599,21 @@ mod tests {
             };
             assert_eq!(tcp_forwards, vec![explicit.to_string()]);
         }
+
+        // Enabled SSH adds loopback forward for ssh.port; disabled SSH does not.
+        let mut ssh_proj = sample_project(NetMode::Passt);
+        ssh_proj.ssh.port = 2221;
+        ssh_proj.ssh.enabled = false;
+        let NetBackend::Passt { tcp_forwards, .. } = resolve_net_backend(&ssh_proj) else {
+            panic!("expected passt backend");
+        };
+        assert!(!tcp_forwards.iter().any(|f| f.contains("2221")));
+
+        ssh_proj.ssh.enabled = true;
+        let NetBackend::Passt { tcp_forwards, .. } = resolve_net_backend(&ssh_proj) else {
+            panic!("expected passt backend");
+        };
+        assert!(tcp_forwards.iter().any(|f| f == "127.0.0.1/2221:2221"));
     }
 
     #[test]

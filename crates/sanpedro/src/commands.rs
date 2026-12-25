@@ -1,17 +1,23 @@
 use crate::cli::{
     AutostartAction, Command, DesktopAction, ImageCommand, KernelCommand, OpenCodeAction,
-    SessionConnect, ShellKind, session_connect,
+    SessionConnect, ShellKind, SshAction, session_connect,
 };
 use crate::client::{AgentClient, is_stdin_tty, is_stdout_tty};
 use crate::completions::{complete_words, completion_script, format_candidates};
 use crate::config::{
     GlobalConfig, MountSpec, default_config_path, load_global_config, load_project_config,
+    save_project_config,
 };
 use crate::doctor::{print_doctor_report, run_doctor};
 use crate::lock::{is_vm_locked, read_pid};
+use crate::ssh::{
+    parse_ssh_pubkey_input, remove_key_from_authorized_keys, render_ssh_client_config,
+    start_ssh_service, sync_ssh_host_files,
+};
 use crate::store::{
-    InitOptions, ProjectPaths, gc_storage, init_project_with_options, is_rootfs_outdated,
-    list_projects, load_project, remove_project, rollback_project, upgrade_project,
+    InitOptions, ProjectPaths, ensure_ssh_port, gc_storage, init_project_with_options,
+    is_rootfs_outdated, list_projects, load_project, remove_project, rollback_project,
+    upgrade_project,
 };
 use crate::vm::{
     ensure_running, run_krun_in_userns, run_vm_in_process, start_opencode_service, start_vm,
@@ -142,6 +148,8 @@ struct ProjectStatusJson {
     workspace: String,
     opencode_port: u16,
     opencode_autostart: bool,
+    ssh_port: u16,
+    ssh_enabled: bool,
     yubikey_fido2: bool,
     rootfs_outdated: bool,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -177,6 +185,8 @@ fn collect_project_status(
         workspace: paths.workspace.display().to_string(),
         opencode_port: proj.opencode.port,
         opencode_autostart: proj.opencode.autostart,
+        ssh_port: proj.ssh.port,
+        ssh_enabled: proj.ssh.enabled,
         yubikey_fido2: proj.yubikey.fido2,
         rootfs_outdated: is_rootfs_outdated(global, paths),
         uptime_secs: None,
@@ -256,6 +266,12 @@ fn print_project_status_human(st: &ProjectStatusJson) {
         "OpenCode:  port {} (autostart={})",
         st.opencode_port, st.opencode_autostart
     );
+    if st.ssh_port > 0 {
+        println!(
+            "SSH:       port {} (enabled={})",
+            st.ssh_port, st.ssh_enabled
+        );
+    }
     println!("YubiKey:   fido2={}", st.yubikey_fido2);
 
     if let Some(uptime) = st.uptime_secs {
@@ -340,11 +356,22 @@ fn init(
     cpus: Option<u8>,
     ram_mib: Option<u32>,
     raw_mounts: Vec<String>,
+    ssh: bool,
+    raw_ssh_keys: Vec<String>,
 ) -> Result<i32> {
     let mounts: Vec<MountSpec> = raw_mounts
         .iter()
         .map(|raw| parse_mount_flag(raw))
         .collect::<Result<Vec<_>>>()?;
+    let mut ssh_authorized_keys = Vec::new();
+    for raw in &raw_ssh_keys {
+        for key in parse_ssh_pubkey_input(raw)? {
+            if !ssh_authorized_keys.contains(&key) {
+                ssh_authorized_keys.push(key);
+            }
+        }
+    }
+    let ssh_enabled = ssh || !ssh_authorized_keys.is_empty();
     let (proj, paths) = init_project_with_options(
         global,
         name,
@@ -355,19 +382,33 @@ fn init(
             cpus,
             ram_mib,
             mounts,
+            ssh_enabled,
+            ssh_authorized_keys,
         },
     )?;
+    if proj.ssh.enabled {
+        sync_ssh_host_files(&proj, &paths)?;
+    }
     println!("Initialized jail '{}'", proj.name);
     println!("  Config:    {}", paths.config_file.display());
     println!("  Rootfs:    {}", paths.rootfs.display());
     println!("  Home:      {}", paths.home.display());
     println!("  Workspace: {}", paths.workspace.display());
     println!("  OpenCode:  http://127.0.0.1:{}", proj.opencode.port);
+    if proj.ssh.enabled {
+        println!(
+            "  SSH:       sanpedro@127.0.0.1:{} (enabled)",
+            proj.ssh.port
+        );
+    }
     println!();
     println!(
         "Credentials are isolated per jail (never copied from host). Enter or authenticate inside:"
     );
     println!("  sanpedro {}", proj.name);
+    if proj.ssh.enabled {
+        println!("  sanpedro {} ssh", proj.name);
+    }
     println!("  sanpedro {} gh auth login", proj.name);
     println!("  sanpedro {} claude", proj.name);
     println!("  sanpedro {} agy", proj.name);
@@ -1335,6 +1376,191 @@ fn vm_run(global: &GlobalConfig, name: &str) -> Result<i32> {
     Ok(0)
 }
 
+fn ssh(
+    global: &GlobalConfig,
+    policy: Option<SessionConnect>,
+    name: &str,
+    action: Option<SshAction>,
+    extra_args: Vec<String>,
+) -> Result<i32> {
+    let (mut proj, paths) = load_project(global, name)?;
+    match action {
+        None => {
+            ensure_ssh_port(global, &mut proj, &paths)?;
+            if proj.net == NetMode::Passt && !proj.ssh.enabled && is_vm_locked(&paths.vm_lock) {
+                bail!(
+                    "SSH port {} is not forwarded by the running `passt` sidecar; enable `[ssh] enabled = true` in {} and run `sanpedro {} restart`",
+                    proj.ssh.port,
+                    paths.config_file.display(),
+                    proj.name
+                );
+            }
+            if !proj.ssh.enabled {
+                proj.ssh.enabled = true;
+                save_project_config(&paths.config_file, &proj)?;
+            }
+            let auth_keys_path = paths.home.join(".ssh/authorized_keys");
+            let has_keys = !proj.ssh.authorized_keys.is_empty()
+                || fs::read_to_string(&auth_keys_path)
+                    .ok()
+                    .is_some_and(|s| s.lines().any(|l| !l.trim().is_empty()));
+            if !has_keys {
+                bail!(
+                    "no SSH public keys authorized for '{}'; add one with `sanpedro {} ssh key-add ~/.ssh/id_ed25519.pub`",
+                    proj.name,
+                    proj.name
+                );
+            }
+            ensure_running(global, &proj, &paths)?;
+            start_ssh_service(&proj, &paths)?;
+            let status = ProcCommand::new("ssh")
+                .args([
+                    "-p",
+                    &proj.ssh.port.to_string(),
+                    "-o",
+                    "StrictHostKeyChecking=accept-new",
+                    "sanpedro@127.0.0.1",
+                ])
+                .args(extra_args)
+                .status()
+                .context("failed to run host `ssh`")?;
+            Ok(status.code().unwrap_or(1))
+        }
+        Some(SshAction::Start) => {
+            ensure_ssh_port(global, &mut proj, &paths)?;
+            if proj.net == NetMode::Passt && !proj.ssh.enabled && is_vm_locked(&paths.vm_lock) {
+                bail!(
+                    "SSH port {} is not forwarded by the running `passt` sidecar; set `[ssh] enabled = true` in {} and run `sanpedro {} restart`",
+                    proj.ssh.port,
+                    paths.config_file.display(),
+                    proj.name
+                );
+            }
+            if !proj.ssh.enabled {
+                proj.ssh.enabled = true;
+                save_project_config(&paths.config_file, &proj)?;
+            }
+            ensure_running(global, &proj, &paths)?;
+            start_ssh_service(&proj, &paths)?;
+            println!(
+                "SSH daemon started for '{}' at sanpedro@127.0.0.1:{}",
+                proj.name, proj.ssh.port
+            );
+            Ok(0)
+        }
+        Some(SshAction::Stop) => {
+            if !is_vm_locked(&paths.vm_lock) {
+                println!("VM '{}' is stopped.", proj.name);
+                return Ok(0);
+            }
+            let mut client = connect_agent(expect_policy(policy)?, &paths.agent_sock)?;
+            let _ = client.service("sshd", ServiceAction::Stop)?;
+            println!("SSH daemon stopped for '{}'", proj.name);
+            Ok(0)
+        }
+        Some(SshAction::Status) => {
+            let port = ensure_ssh_port(global, &mut proj, &paths)?;
+            if !is_vm_locked(&paths.vm_lock) {
+                println!(
+                    "SSH '{}' stopped (VM not running, enabled={}, port={port})",
+                    proj.name, proj.ssh.enabled
+                );
+                return Ok(0);
+            }
+            let mut client = connect_agent(expect_policy(policy)?, &paths.agent_sock)?;
+            if let ServerMessage::ServiceReply {
+                running,
+                pid,
+                port: live_port,
+                ..
+            } = client.service("sshd", ServiceAction::Status)?
+            {
+                let state = if running { "running" } else { "stopped" };
+                let pid_str = pid.map_or_else(|| "none".to_string(), |p| p.to_string());
+                println!(
+                    "SSH '{}': {state} (pid={pid_str}, target=sanpedro@127.0.0.1:{})",
+                    proj.name,
+                    live_port.unwrap_or(port)
+                );
+            }
+            Ok(0)
+        }
+        Some(SshAction::Logs { lines }) => {
+            ensure_running(global, &proj, &paths)?;
+            let mut client = connect_agent(expect_policy(policy)?, &paths.agent_sock)?;
+            if let ServerMessage::ServiceReply {
+                logs: Some(text), ..
+            } = client.service("sshd", ServiceAction::Logs { tail_lines: lines })?
+            {
+                print!("{text}");
+            }
+            Ok(0)
+        }
+        Some(SshAction::Config) => {
+            ensure_ssh_port(global, &mut proj, &paths)?;
+            print!("{}", render_ssh_client_config(&proj));
+            Ok(0)
+        }
+        Some(SshAction::KeyAdd { key }) => {
+            ensure_ssh_port(global, &mut proj, &paths)?;
+            let parsed = parse_ssh_pubkey_input(&key)?;
+            let mut added = 0usize;
+            for k in parsed {
+                if !proj.ssh.authorized_keys.contains(&k) {
+                    proj.ssh.authorized_keys.push(k);
+                    added += 1;
+                }
+            }
+            save_project_config(&paths.config_file, &proj)?;
+            sync_ssh_host_files(&proj, &paths)?;
+            println!(
+                "Authorized {added} new SSH key(s) for '{}' (total: {})",
+                proj.name,
+                proj.ssh.authorized_keys.len()
+            );
+            Ok(0)
+        }
+        Some(SshAction::KeyList) => {
+            if proj.ssh.authorized_keys.is_empty() {
+                println!(
+                    "No SSH keys configured in project.toml for '{}'. Add one with `sanpedro {} ssh key-add ~/.ssh/id_ed25519.pub`.",
+                    proj.name, proj.name
+                );
+            } else {
+                for (i, key) in proj.ssh.authorized_keys.iter().enumerate() {
+                    println!("{}: {key}", i + 1);
+                }
+            }
+            Ok(0)
+        }
+        Some(SshAction::KeyRm { target }) => {
+            let idx = if let Ok(one_based) = target.parse::<usize>()
+                && one_based >= 1
+                && one_based <= proj.ssh.authorized_keys.len()
+            {
+                Some(one_based - 1)
+            } else {
+                proj.ssh
+                    .authorized_keys
+                    .iter()
+                    .position(|k| k.contains(&target))
+            };
+            let Some(i) = idx else {
+                bail!(
+                    "no authorized SSH key matched '{target}' for '{}' (run `sanpedro {} ssh key-list`)",
+                    proj.name,
+                    proj.name
+                );
+            };
+            let removed = proj.ssh.authorized_keys.remove(i);
+            save_project_config(&paths.config_file, &proj)?;
+            remove_key_from_authorized_keys(&paths, &removed)?;
+            println!("Removed SSH key from '{}'", proj.name);
+            Ok(0)
+        }
+    }
+}
+
 fn completions(shell: ShellKind) -> Result<i32> {
     print!("{}", completion_script(shell));
     Ok(0)
@@ -1366,6 +1592,8 @@ pub fn dispatch(command: Command) -> Result<i32> {
             cpus,
             ram_mib,
             mounts,
+            ssh,
+            ssh_keys,
         } => init(
             &global,
             &name,
@@ -1375,6 +1603,8 @@ pub fn dispatch(command: Command) -> Result<i32> {
             cpus,
             ram_mib,
             mounts,
+            ssh,
+            ssh_keys,
         ),
         Command::List { json } => list(&global, json),
         Command::Status { name, json } => status(&global, policy, name, json),
@@ -1403,6 +1633,11 @@ pub fn dispatch(command: Command) -> Result<i32> {
         Command::Autostart { name, action } => autostart(&global, &name, action),
         Command::Desktop { name, action } => desktop(&global, &name, action),
         Command::Opencode { name, action } => opencode(&global, policy, &name, action),
+        Command::Ssh {
+            name,
+            action,
+            extra_args,
+        } => ssh(&global, policy, &name, action, extra_args),
         Command::Claude { name, args } => {
             run_interactive_tool(&global, policy, &name, "claude", args)
         }

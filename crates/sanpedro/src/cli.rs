@@ -55,7 +55,7 @@ JAIL COMMANDS (target-first):
   sanpedro <JAIL> -- <CMD...>      Run a command inside the jail
   sanpedro <JAIL> <ACTION>         Operate on a specific jail (run `sanpedro <JAIL> --help`)
 
-  Actions: shell, exec, start, stop, restart, status, logs, chrome, term (ghostty),
+  Actions: shell, exec, ssh, start, stop, restart, status, logs, chrome, term (ghostty),
            opencode, claude, agy, gh, autostart, desktop, edit, upgrade, rollback, rm
 
 SHELL COMPLETIONS:
@@ -145,6 +145,32 @@ pub enum DesktopAction {
 }
 
 #[derive(Debug, Subcommand)]
+pub enum SshAction {
+    /// Start the supervised guest `sshd` service (auto-starts VM)
+    Start,
+    /// Stop the guest `sshd` service
+    Stop,
+    /// Show guest `sshd` status and port
+    Status,
+    /// Print recent `sshd` logs
+    Logs {
+        #[arg(long, default_value_t = 100)]
+        lines: usize,
+    },
+    /// Print a ready-to-paste `~/.ssh/config` block for this jail
+    Config,
+    /// Authorize an SSH public key (`.pub` file path or raw public key string)
+    #[command(name = "key-add")]
+    KeyAdd { key: String },
+    /// List configured SSH authorized public keys for this jail
+    #[command(name = "key-list")]
+    KeyList,
+    /// Remove an authorized SSH public key (1-based index or matching substring)
+    #[command(name = "key-rm")]
+    KeyRm { target: String },
+}
+
+#[derive(Debug, Subcommand)]
 pub enum GlobalCommand {
     /// Manage the base Arch guest rootfs image
     Image {
@@ -178,6 +204,12 @@ pub enum GlobalCommand {
         /// Extra host mount (`HOST:GUEST` or `HOST:GUEST:ro|rw`, repeatable)
         #[arg(long = "mount")]
         mounts: Vec<String>,
+        /// Enable opt-in guest `sshd` service on boot
+        #[arg(long)]
+        ssh: bool,
+        /// Authorize an initial SSH public key (`.pub` file path or raw key, repeatable; implies `--ssh`)
+        #[arg(long = "ssh-key")]
+        ssh_keys: Vec<String>,
     },
     /// List configured jails, running state, backends, and OpenCode port
     #[command(alias = "ls")]
@@ -293,6 +325,11 @@ pub enum JailAction {
         #[arg(long)]
         force: bool,
     },
+    /// Manage guest `sshd` or connect via host `ssh` (auto-starts VM & sshd)
+    Ssh {
+        #[command(subcommand)]
+        action: Option<SshAction>,
+    },
     /// Open an interactive PTY shell inside /workspace (auto-starts VM)
     Shell,
     /// Execute a command inside the jail (auto-starts VM)
@@ -376,6 +413,8 @@ pub enum Command {
         cpus: Option<u8>,
         ram_mib: Option<u32>,
         mounts: Vec<String>,
+        ssh: bool,
+        ssh_keys: Vec<String>,
     },
     List {
         json: bool,
@@ -440,6 +479,11 @@ pub enum Command {
     Opencode {
         name: String,
         action: Option<OpenCodeAction>,
+    },
+    Ssh {
+        name: String,
+        action: Option<SshAction>,
+        extra_args: Vec<String>,
     },
     Claude {
         name: String,
@@ -528,6 +572,8 @@ where
                 cpus,
                 ram,
                 mounts,
+                ssh,
+                ssh_keys,
             } => Command::Init {
                 name,
                 workspace,
@@ -536,6 +582,8 @@ where
                 cpus,
                 ram_mib: ram,
                 mounts,
+                ssh,
+                ssh_keys,
             },
             GlobalCommand::List { json } => Command::List { json },
             GlobalCommand::Status { json } => Command::Status { name: None, json },
@@ -591,6 +639,21 @@ where
         });
     }
 
+    // Shorthand: `sanpedro <jail> ssh -- <extra ssh args...>` forwards flags/cmd to host `ssh`.
+    if args.get(2).and_then(|s| s.to_str()) == Some("ssh")
+        && args.get(3).and_then(|s| s.to_str()) == Some("--")
+    {
+        let extra_args: Vec<String> = args[4..]
+            .iter()
+            .map(|s| s.to_string_lossy().into_owned())
+            .collect();
+        return Ok(Command::Ssh {
+            name: jail,
+            action: None,
+            extra_args,
+        });
+    }
+
     // Build synthetic argv for `JailCli`: ["sanpedro <jail>", args[2..]...]
     let mut jail_argv = Vec::with_capacity(args.len().saturating_sub(1));
     jail_argv.push(OsString::from(format!("sanpedro {jail}")));
@@ -632,6 +695,11 @@ where
         JailAction::Autostart { action } => Command::Autostart { name: jail, action },
         JailAction::Desktop { action } => Command::Desktop { name: jail, action },
         JailAction::Opencode { action } => Command::Opencode { name: jail, action },
+        JailAction::Ssh { action } => Command::Ssh {
+            name: jail,
+            action,
+            extra_args: Vec::new(),
+        },
         JailAction::Claude { args } => Command::Claude { name: jail, args },
         JailAction::Agy { args } => Command::Agy { name: jail, args },
         JailAction::Gh { args } => Command::Gh { name: jail, args },
@@ -662,6 +730,7 @@ pub fn session_connect(command: &Command) -> Option<SessionConnect> {
             Some(SessionConnect::Control(CONTROL_RPC_TIMEOUT))
         }
         Command::Opencode { action, .. } => Some(opencode_session(action)),
+        Command::Ssh { action, .. } => ssh_session(action),
         Command::Shell { .. }
         | Command::Exec { .. }
         | Command::Claude { .. }
@@ -688,6 +757,22 @@ pub fn session_connect(command: &Command) -> Option<SessionConnect> {
         | Command::VmRun { .. }
         | Command::UsernsExec { .. }
         | Command::VmKrun { .. } => None,
+    }
+}
+
+fn ssh_session(action: &Option<SshAction>) -> Option<SessionConnect> {
+    match action {
+        Some(SshAction::Stop | SshAction::Status | SshAction::Logs { .. }) => {
+            Some(SessionConnect::Control(CONTROL_RPC_TIMEOUT))
+        }
+        Some(
+            SshAction::Start
+            | SshAction::Config
+            | SshAction::KeyAdd { .. }
+            | SshAction::KeyList
+            | SshAction::KeyRm { .. },
+        )
+        | None => None,
     }
 }
 
@@ -799,6 +884,30 @@ mod tests {
                 "https://oc.example.com",
             ],
             &["sanpedro", "acme", "opencode", "pair", "--remote", "--yes"],
+            &[
+                "sanpedro",
+                "init",
+                "acme",
+                "--ssh",
+                "--ssh-key",
+                "~/.ssh/id_ed25519.pub",
+            ],
+            &["sanpedro", "acme", "ssh"],
+            &["sanpedro", "acme", "ssh", "--", "-L", "8080:127.0.0.1:8080"],
+            &["sanpedro", "acme", "ssh", "start"],
+            &["sanpedro", "acme", "ssh", "stop"],
+            &["sanpedro", "acme", "ssh", "status"],
+            &["sanpedro", "acme", "ssh", "logs", "--lines", "50"],
+            &["sanpedro", "acme", "ssh", "config"],
+            &[
+                "sanpedro",
+                "acme",
+                "ssh",
+                "key-add",
+                "~/.ssh/id_ed25519.pub",
+            ],
+            &["sanpedro", "acme", "ssh", "key-list"],
+            &["sanpedro", "acme", "ssh", "key-rm", "1"],
             &["sanpedro", "acme", "claude", "--version"],
             &["sanpedro", "acme", "agy", "--help"],
             &["sanpedro", "acme", "gh", "auth", "status"],

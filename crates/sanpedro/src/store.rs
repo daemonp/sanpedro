@@ -421,6 +421,8 @@ pub struct InitOptions<'a> {
     pub cpus: Option<u8>,
     pub ram_mib: Option<u32>,
     pub mounts: Vec<crate::config::MountSpec>,
+    pub ssh_enabled: bool,
+    pub ssh_authorized_keys: Vec<String>,
 }
 
 pub fn init_project(
@@ -521,11 +523,18 @@ fn finish_init_project(
     name: &str,
     opts: InitOptions<'_>,
 ) -> Result<ProjectConfig> {
-    let existing_ports: Vec<u16> = list_projects(global)?
-        .into_iter()
+    let existing = list_projects(global)?;
+    let existing_ports: Vec<u16> = existing
+        .iter()
         .map(|(proj, _)| proj.opencode.port)
         .collect();
+    let existing_ssh_ports: Vec<u16> = existing
+        .iter()
+        .map(|(proj, _)| proj.ssh.port)
+        .filter(|&p| p > 0)
+        .collect();
     let port = allocate_opencode_port(global.opencode_port_base, &existing_ports);
+    let ssh_port = allocate_opencode_port(global.ssh_port_base, &existing_ssh_ports);
     let password = generate_password()?;
     let proj = ProjectConfig {
         name: name.to_string(),
@@ -541,6 +550,11 @@ fn finish_init_project(
             port,
             password,
         },
+        ssh: crate::config::SshConfig {
+            enabled: opts.ssh_enabled,
+            port: ssh_port,
+            authorized_keys: opts.ssh_authorized_keys,
+        },
         window: WindowConfig {
             class: format!("sanpedro-{name}"),
             title_prefix: format!("[{name}] "),
@@ -552,6 +566,27 @@ fn finish_init_project(
     };
     write_new_project(global, base, paths, &proj)?;
     Ok(proj)
+}
+
+/// Allocate and persist a unique SSH port for jails whose `project.toml`
+/// predates `[ssh]` (where `ssh.port == 0`).
+pub fn ensure_ssh_port(
+    global: &GlobalConfig,
+    proj: &mut ProjectConfig,
+    paths: &ProjectPaths,
+) -> Result<u16> {
+    if proj.ssh.port > 0 {
+        return Ok(proj.ssh.port);
+    }
+    let existing_ssh_ports: Vec<u16> = list_projects(global)?
+        .into_iter()
+        .map(|(p, _)| p.ssh.port)
+        .filter(|&p| p > 0)
+        .collect();
+    let port = allocate_opencode_port(global.ssh_port_base, &existing_ssh_ports);
+    proj.ssh.port = port;
+    save_project_config(&paths.config_file, proj)?;
+    Ok(port)
 }
 
 fn write_new_project(

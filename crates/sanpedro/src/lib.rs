@@ -10,6 +10,7 @@ pub mod krun_ffi;
 pub mod lock;
 pub mod net;
 pub mod preflight;
+pub mod ssh;
 pub mod store;
 pub mod userns;
 pub mod vm;

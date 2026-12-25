@@ -232,6 +232,7 @@ sanpedro acme edit
 | `sanpedro <jail> -- <cmd>...` | Run a one-off command inside `/workspace` (shorthand for `exec`) |
 | `sanpedro <jail> shell` | Interactive PTY zsh shell in `/workspace` |
 | `sanpedro <jail> exec [-t\|--tty] [--cwd DIR] -- <cmd>...` | Run a command inside the jail |
+| `sanpedro <jail> ssh [start\|stop\|status\|logs\|config\|key-add\|key-list\|key-rm]` | Connect via host `ssh` (or manage opt-in pubkey-only guest `sshd`) |
 | `sanpedro <jail> start [--foreground]` | Boot a jail (detached by default) |
 | `sanpedro <jail> stop [--force]` | Gracefully shut down (or force-terminate) a running jail |
 | `sanpedro <jail> restart [--force]` | Stop (if running) and start a jail |
@@ -293,6 +294,11 @@ workspace_path = ""         # empty = managed projects/<name>/workspace
 autostart = false
 port = 4101                 # auto-allocated, unique per jail
 password = "<32-hex>"       # HTTP Basic auth & service.json password
+
+[ssh]
+enabled = false             # opt-in pubkey-only guest sshd (persists host keys across upgrades)
+port = 2221                 # auto-allocated from global ssh_port_base (2221)
+authorized_keys = []        # managed via `sanpedro <jail> ssh key-add ~/.ssh/id_ed25519.pub`
 
 [window]
 class = "sanpedro-acme"

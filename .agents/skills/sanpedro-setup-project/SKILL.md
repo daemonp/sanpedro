@@ -93,6 +93,9 @@ sanpedro acme                             # interactive shell in /workspace (aut
 sanpedro acme start                       # boot detached
 sanpedro acme -- ls -la                   # shorthand for `exec`
 sanpedro acme exec -t -- htop             # exec with PTY
+sanpedro acme ssh key-add ~/.ssh/id_ed25519.pub
+sanpedro acme ssh                         # connect via opt-in pubkey-only guest sshd
+sanpedro acme ssh config                  # print ~/.ssh/config stanza (for VS Code/Zed/rsync)
 
 sanpedro acme chrome                      # launch isolated Chromium (Wayland)
 sanpedro acme chrome https://example.com  # open a specific URL
