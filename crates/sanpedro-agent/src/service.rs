@@ -1,4 +1,4 @@
-use crate::boot::{detach_session, drop_privileges_pre_exec};
+use crate::boot::{detach_session, drop_privileges_and_chdir, open_safe_log_file};
 use crate::exec::build_child_env;
 use crate::mounts::ensure_no_symlink_components;
 use crate::reaper::child_reaper;
@@ -82,17 +82,20 @@ fn refresh_service(svc: &mut ManagedService) -> bool {
 }
 
 pub fn tail_file_lines(path: &Path, tail_lines: usize) -> String {
+    if ensure_no_symlink_components(path).is_err() {
+        return String::new();
+    }
     let mut file = match OpenOptions::new()
         .read(true)
-        .custom_flags(libc::O_NOFOLLOW | libc::O_CLOEXEC)
+        .custom_flags(libc::O_NOFOLLOW | libc::O_CLOEXEC | libc::O_NONBLOCK)
         .open(path)
     {
         Ok(file) => file,
         Err(_) => return String::new(),
     };
     let len = match file.metadata() {
-        Ok(meta) => meta.len(),
-        Err(_) => return String::new(),
+        Ok(meta) if meta.is_file() => meta.len(),
+        _ => return String::new(),
     };
     let start = len.saturating_sub(LOG_TAIL_MAX_BYTES);
     if file.seek(SeekFrom::Start(start)).is_err() {
@@ -225,17 +228,8 @@ fn confine_service_log(state_dir: &Path, log_path: &str) -> Result<PathBuf, Stri
     Ok(requested)
 }
 
-fn open_log_pair(path: &Path) -> io::Result<(File, File)> {
-    if let Some(parent) = path.parent()
-        && !parent.as_os_str().is_empty()
-    {
-        fs::create_dir_all(parent)?;
-    }
-    let log = OpenOptions::new()
-        .create(true)
-        .append(true)
-        .custom_flags(libc::O_NOFOLLOW | libc::O_CLOEXEC)
-        .open(path)?;
+fn open_log_pair(path: &Path, uid: u32, gid: u32) -> io::Result<(File, File)> {
+    let log = open_safe_log_file(path, uid, gid)?;
     let err = log.try_clone()?;
     Ok((log, err))
 }
@@ -271,7 +265,7 @@ fn start_service(
         Ok(path) => path,
         Err(message) => return ServerMessage::Error { message },
     };
-    let (log_file, log_err) = match open_log_pair(&log_pb) {
+    let (log_file, log_err) = match open_log_pair(&log_pb, boot.uid, boot.gid) {
         Ok(pair) => pair,
         Err(e) => {
             return ServerMessage::Error {
@@ -285,12 +279,11 @@ fn start_service(
     cmd.args(&req.argv[1..])
         .env_clear()
         .envs(&full_env)
-        .current_dir(&req.cwd)
         .stdin(Stdio::null())
         .stdout(Stdio::from(log_file))
         .stderr(Stdio::from(log_err));
     detach_session(&mut cmd);
-    drop_privileges_pre_exec(&mut cmd, boot.uid, boot.gid);
+    drop_privileges_and_chdir(&mut cmd, boot.uid, boot.gid, Some(&req.cwd));
 
     match child_reaper().spawn_registered(&mut cmd) {
         Ok((child, exit_rx)) => {
@@ -323,30 +316,55 @@ fn signal_tree(pid: u32, sig: i32) {
     }
     let pid = pid as libc::pid_t;
     unsafe {
-        let _ = libc::kill(-pid, sig);
-        let _ = libc::kill(pid, sig);
+        // Services and helpers call setsid(), so `pid` is the process-group
+        // leader. Only fall back to signaling `pid` directly when the group
+        // does not exist (`ESRCH`), avoiding double delivery.
+        if libc::kill(-pid, sig) != 0
+            && io::Error::last_os_error().raw_os_error() == Some(libc::ESRCH)
+        {
+            let _ = libc::kill(pid, sig);
+        }
     }
 }
 
-fn stop_service(st: &mut AgentState, name: String) -> ServerMessage {
-    let Some(svc) = st.services.get_mut(&name) else {
-        return service_reply(name, false, None, None, None);
-    };
-    if refresh_service(svc) {
-        let pid = svc.pid;
-        signal_tree(pid, libc::SIGTERM);
-        let deadline = Instant::now() + Duration::from_secs(5);
-        while Instant::now() < deadline && refresh_service(svc) {
-            thread::sleep(Duration::from_millis(50));
+fn stop_service(state: &Mutex<AgentState>, name: String) -> ServerMessage {
+    let (pid, port) = {
+        let mut st = state.lock().unwrap();
+        let Some(svc) = st.services.get_mut(&name) else {
+            return service_reply(name, false, None, None, None);
+        };
+        if !refresh_service(svc) {
+            return service_reply(name, false, None, svc.port, None);
         }
-        if refresh_service(svc) {
-            signal_tree(pid, libc::SIGKILL);
-            child_reaper().reap_once();
-            let _ = svc.exit_rx.recv_timeout(Duration::from_secs(2));
+        (svc.pid, svc.port)
+    };
+
+    signal_tree(pid, libc::SIGTERM);
+    let is_still_running = || {
+        let mut st = state.lock().unwrap();
+        match st.services.get_mut(&name) {
+            Some(svc) if svc.pid == pid => refresh_service(svc),
+            _ => false,
+        }
+    };
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while Instant::now() < deadline && is_still_running() {
+        thread::sleep(Duration::from_millis(50));
+    }
+    if is_still_running() {
+        signal_tree(pid, libc::SIGKILL);
+        let kill_deadline = Instant::now() + Duration::from_secs(2);
+        while Instant::now() < kill_deadline && is_still_running() {
+            thread::sleep(Duration::from_millis(25));
+        }
+        let mut st = state.lock().unwrap();
+        if let Some(svc) = st.services.get_mut(&name)
+            && svc.pid == pid
+        {
             svc.exited = true;
         }
     }
-    service_reply(name, false, None, svc.port, None)
+    service_reply(name, false, None, port, None)
 }
 
 pub fn handle_service(
@@ -381,10 +399,7 @@ pub fn handle_service(
                 },
             )
         }
-        ServiceAction::Stop => {
-            let mut st = state.lock().unwrap();
-            stop_service(&mut st, name)
-        }
+        ServiceAction::Stop => stop_service(state, name),
         ServiceAction::Status => {
             let mut st = state.lock().unwrap();
             match st.services.get_mut(&name) {
@@ -406,14 +421,14 @@ pub fn handle_service(
             match st.services.get_mut(&name) {
                 Some(svc) => {
                     let running = refresh_service(svc);
-                    let pid = svc.pid;
+                    let pid = if running { Some(svc.pid) } else { None };
                     let port = svc.port;
                     let log_path = svc.log_path.clone();
                     drop(st);
                     service_reply(
                         name,
                         running,
-                        Some(pid),
+                        pid,
                         port,
                         Some(tail_file_lines(&log_path, tail_lines)),
                     )
@@ -450,7 +465,7 @@ pub fn handle_launch_gui(
         filtered.as_str()
     };
     let log_pb = state_dir.join(format!("{stem}.log"));
-    let (log_file, log_err) = match open_log_pair(&log_pb) {
+    let (log_file, log_err) = match open_log_pair(&log_pb, boot.uid, boot.gid) {
         Ok(pair) => pair,
         Err(e) => {
             return ServerMessage::Error {
@@ -464,12 +479,16 @@ pub fn handle_launch_gui(
     cmd.args(&argv[1..])
         .env_clear()
         .envs(&full_env)
-        .current_dir(cwd.unwrap_or("/workspace"))
         .stdin(Stdio::null())
         .stdout(Stdio::from(log_file))
         .stderr(Stdio::from(log_err));
     detach_session(&mut cmd);
-    drop_privileges_pre_exec(&mut cmd, boot.uid, boot.gid);
+    drop_privileges_and_chdir(
+        &mut cmd,
+        boot.uid,
+        boot.gid,
+        Some(cwd.unwrap_or("/workspace")),
+    );
 
     match child_reaper().spawn_registered(&mut cmd) {
         Ok((child, _exit_rx)) => {
@@ -498,10 +517,16 @@ pub fn handle_launch_gui(
 
 pub fn handle_shutdown(state: &Mutex<AgentState>, timeout_ms: u64, is_test_mode: bool) {
     let pids: Vec<u32> = {
-        let st = state.lock().unwrap();
+        let mut st = state.lock().unwrap();
         st.shutdown_requested.store(true, Ordering::SeqCst);
-        let mut all: Vec<u32> = st.services.values().map(|s| s.pid).collect();
+        let mut all: Vec<u32> = st
+            .services
+            .values_mut()
+            .filter_map(|s| refresh_service(s).then_some(s.pid))
+            .collect();
+        st.active_jobs.retain(|&pid, _| pid_alive(pid));
         all.extend(st.active_jobs.keys().copied());
+        st.helper_pids.retain(|&pid| pid_alive(pid));
         all.extend(st.helper_pids.iter().copied());
         all
     };
@@ -521,12 +546,25 @@ pub fn handle_shutdown(state: &Mutex<AgentState>, timeout_ms: u64, is_test_mode:
         thread::sleep(Duration::from_millis(50));
     }
 
+    let mut sent_kill = false;
     for &pid in &pids {
         if pid_alive(pid) {
             signal_tree(pid, libc::SIGKILL);
+            sent_kill = true;
         }
     }
-    child_reaper().reap_once();
+    if sent_kill {
+        let kill_deadline = Instant::now() + Duration::from_millis(250);
+        while Instant::now() < kill_deadline {
+            child_reaper().reap_once();
+            if pids.iter().all(|&p| !pid_alive(p)) {
+                break;
+            }
+            thread::sleep(Duration::from_millis(20));
+        }
+    } else {
+        child_reaper().reap_once();
+    }
 
     if !is_test_mode {
         unsafe {

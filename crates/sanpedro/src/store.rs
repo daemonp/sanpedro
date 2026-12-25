@@ -437,6 +437,12 @@ pub fn init_project(
         );
     }
 
+    if let Some(ws) = workspace_override
+        && !ws.is_empty()
+    {
+        crate::config::validate_workspace_path(ws, &crate::config::host_home_dir())?;
+    }
+
     let projects_dir = global.data_dir_path().join("projects");
     fs::create_dir_all(&projects_dir)
         .with_context(|| format!("failed to create {}", projects_dir.display()))?;
@@ -636,8 +642,17 @@ pub fn remove_project(global: &GlobalConfig, name: &str) -> Result<()> {
     if fs::symlink_metadata(&staged).is_ok() {
         delete_rootfs(&staged)?;
     }
-    fs::remove_dir_all(&paths.root)
-        .with_context(|| format!("failed to remove {}", paths.root.display()))?;
+    if let Err(err) = fs::remove_dir_all(&paths.root) {
+        if err.kind() == io::ErrorKind::PermissionDenied {
+            // `home/` or `workspace/` may contain files owned by subordinate
+            // userns UIDs (e.g. from `sudo` inside the jail); remove inside
+            // the passthrough user namespace.
+            delete_rootfs(&paths.root)
+                .with_context(|| format!("failed to remove {}", paths.root.display()))?;
+        } else {
+            return Err(err).with_context(|| format!("failed to remove {}", paths.root.display()));
+        }
+    }
     Ok(())
 }
 
@@ -687,10 +702,19 @@ pub fn gc_storage(global: &GlobalConfig, dry_run: bool) -> Result<GcReport> {
     for (proj, paths) in list_projects(global)? {
         let candidates = [paths.rootfs_prev.clone(), paths.root.join("rootfs.new")];
         let existing: Vec<PathBuf> = candidates
-            .into_iter()
+            .iter()
             .filter(|p| fs::symlink_metadata(p).is_ok())
+            .cloned()
             .collect();
         if existing.is_empty() {
+            continue;
+        }
+        if dry_run {
+            if crate::lock::is_vm_locked(&paths.vm_lock) {
+                report.skipped_projects.push(proj.name);
+                continue;
+            }
+            report.removed_paths.extend(existing);
             continue;
         }
         let _lock = match VmLock::try_acquire(&paths.vm_lock) {
@@ -701,11 +725,11 @@ pub fn gc_storage(global: &GlobalConfig, dry_run: bool) -> Result<GcReport> {
             }
             Err(err) => return Err(err),
         };
-        for path in existing {
-            if !dry_run {
+        for path in candidates {
+            if fs::symlink_metadata(&path).is_ok() {
                 delete_rootfs(&path)?;
+                report.removed_paths.push(path);
             }
-            report.removed_paths.push(path);
         }
     }
 

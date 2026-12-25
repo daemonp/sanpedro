@@ -2,7 +2,22 @@ use anyhow::{Context, Result, anyhow};
 use std::fs::{self, File, OpenOptions};
 use std::io;
 use std::os::fd::AsRawFd;
+use std::os::unix::fs::OpenOptionsExt;
 use std::path::Path;
+
+fn flock_retry(fd: i32, op: libc::c_int) -> io::Result<()> {
+    loop {
+        let rc = unsafe { libc::flock(fd, op) };
+        if rc == 0 {
+            return Ok(());
+        }
+        let err = io::Error::last_os_error();
+        if err.kind() == io::ErrorKind::Interrupted {
+            continue;
+        }
+        return Err(err);
+    }
+}
 
 /// Advisory exclusive lock on a project's `run/vm.lock`.
 ///
@@ -25,15 +40,14 @@ impl VmLock {
             .read(true)
             .write(true)
             .truncate(false)
+            .custom_flags(libc::O_NOFOLLOW)
             .open(path)
             .with_context(|| format!("failed to open lockfile {}", path.display()))?;
 
         // SAFETY: `file` is an open descriptor. `flock` is an advisory lock on
         // that descriptor; `LOCK_NB` makes a contended lock return EWOULDBLOCK
         // instead of blocking. The descriptor stays open until the guard drops.
-        let rc = unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) };
-        if rc != 0 {
-            let err = io::Error::last_os_error();
+        if let Err(err) = flock_retry(file.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) {
             if err.raw_os_error() == Some(libc::EWOULDBLOCK) {
                 return Err(anyhow!(
                     "VM lock {} is already held by a running instance",
@@ -57,7 +71,11 @@ impl Drop for VmLock {
 }
 
 pub fn is_vm_locked(path: &Path) -> bool {
-    let file = match OpenOptions::new().read(true).write(true).open(path) {
+    let file = match OpenOptions::new()
+        .read(true)
+        .custom_flags(libc::O_NOFOLLOW)
+        .open(path)
+    {
         Ok(file) => file,
         // A missing lock file means nobody holds it. Every other open failure
         // (permissions, a directory, an unreadable path) must not look idle:
@@ -65,13 +83,13 @@ pub fn is_vm_locked(path: &Path) -> bool {
         Err(err) if err.kind() == io::ErrorKind::NotFound => return false,
         Err(_) => return true,
     };
-    // SAFETY: `file` is open. A successful non-blocking exclusive lock means
-    // nobody else holds it; release immediately so this probe does not keep
-    // the VM locked. EWOULDBLOCK means a live holder. Any other flock failure
-    // is also reported as locked — `false` is reserved for NotFound and a
-    // probe that actually acquired the lock.
-    let rc = unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) };
-    if rc == 0 {
+    if !file.metadata().is_ok_and(|meta| meta.is_file()) {
+        return true;
+    }
+    // Probe with a non-blocking shared lock so read-only `list`/`status`
+    // queries do not contend with one another, while an active `LOCK_EX` VM
+    // holder still fails with EWOULDBLOCK.
+    if flock_retry(file.as_raw_fd(), libc::LOCK_SH | libc::LOCK_NB).is_ok() {
         unsafe {
             let _ = libc::flock(file.as_raw_fd(), libc::LOCK_UN);
         }

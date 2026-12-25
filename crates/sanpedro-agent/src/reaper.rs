@@ -10,11 +10,12 @@
 
 use std::collections::HashMap;
 use std::io;
+use std::os::fd::RawFd;
 use std::process::{Child, Command};
+use std::sync::atomic::{AtomicI32, Ordering};
 use std::sync::mpsc::{self, Receiver, Sender};
 use std::sync::{Mutex, Once, OnceLock};
 use std::thread;
-use std::time::Duration;
 
 struct ReaperInner {
     waiters: HashMap<u32, Sender<i32>>,
@@ -25,6 +26,40 @@ pub struct ChildReaper {
 }
 
 static REAPER: OnceLock<ChildReaper> = OnceLock::new();
+static SIGCHLD_PIPE_W: AtomicI32 = AtomicI32::new(-1);
+
+extern "C" fn sigchld_handler(_sig: libc::c_int) {
+    let fd = SIGCHLD_PIPE_W.load(Ordering::Relaxed);
+    if fd >= 0 {
+        let byte = 1u8;
+        // Async-signal-safe non-blocking write to wake the reaper thread.
+        unsafe {
+            let _ = libc::write(fd, (&raw const byte).cast::<libc::c_void>(), 1);
+        }
+    }
+}
+
+fn create_wakeup_pipe() -> io::Result<(RawFd, RawFd)> {
+    let mut fds = [0i32; 2];
+    if unsafe { libc::pipe2(fds.as_mut_ptr(), libc::O_CLOEXEC | libc::O_NONBLOCK) } != 0 {
+        return Err(io::Error::last_os_error());
+    }
+    Ok((fds[0], fds[1]))
+}
+
+fn install_sigchld_wakeup(write_fd: RawFd) -> io::Result<()> {
+    SIGCHLD_PIPE_W.store(write_fd, Ordering::Release);
+    unsafe {
+        let mut sa: libc::sigaction = std::mem::zeroed();
+        sa.sa_sigaction = sigchld_handler as *const () as libc::sighandler_t;
+        libc::sigemptyset(&raw mut sa.sa_mask);
+        sa.sa_flags = libc::SA_RESTART | libc::SA_NOCLDSTOP;
+        if libc::sigaction(libc::SIGCHLD, &raw const sa, std::ptr::null_mut()) != 0 {
+            return Err(io::Error::last_os_error());
+        }
+    }
+    Ok(())
+}
 
 /// The process-wide reaper. Starts the reaper thread on first use.
 pub fn child_reaper() -> &'static ChildReaper {
@@ -40,14 +75,49 @@ pub fn child_reaper() -> &'static ChildReaper {
 fn ensure_reaper_thread() {
     static STARTED: Once = Once::new();
     STARTED.call_once(|| {
+        let pipe = create_wakeup_pipe().and_then(|(r, w)| {
+            install_sigchld_wakeup(w)?;
+            Ok(r)
+        });
         thread::Builder::new()
             .name("child-reaper".into())
-            .spawn(|| {
-                loop {
-                    if let Some(reaper) = REAPER.get() {
-                        reaper.reap_once();
+            .spawn(move || match pipe {
+                Ok(read_fd) => {
+                    let mut drain = [0u8; 64];
+                    loop {
+                        if let Some(reaper) = REAPER.get() {
+                            reaper.reap_once();
+                        }
+                        let mut pfd = libc::pollfd {
+                            fd: read_fd,
+                            events: libc::POLLIN,
+                            revents: 0,
+                        };
+                        let rc = unsafe { libc::poll(&raw mut pfd, 1, -1) };
+                        if rc > 0 {
+                            loop {
+                                let n = unsafe {
+                                    libc::read(
+                                        read_fd,
+                                        drain.as_mut_ptr().cast::<libc::c_void>(),
+                                        drain.len(),
+                                    )
+                                };
+                                if n <= 0 {
+                                    break;
+                                }
+                            }
+                        }
                     }
-                    thread::sleep(Duration::from_millis(20));
+                }
+                Err(_) => {
+                    // Fallback if pipe/sigaction failed.
+                    loop {
+                        if let Some(reaper) = REAPER.get() {
+                            reaper.reap_once();
+                        }
+                        thread::sleep(std::time::Duration::from_millis(50));
+                    }
                 }
             })
             .expect("failed to spawn child reaper");
@@ -107,6 +177,7 @@ fn exit_code_from_status(status: libc::c_int) -> i32 {
 mod tests {
     use super::*;
     use std::process::Stdio;
+    use std::time::Duration;
 
     #[test]
     fn reaper_collects_repeated_spawns_without_echild() {

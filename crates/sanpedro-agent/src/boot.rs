@@ -1,11 +1,13 @@
-use crate::mounts::cstr_path;
+use crate::mounts::{cstr_path, ensure_no_symlink_components};
 use sanpedro_proto::boot::{GuestNetConfig, NetMode};
-use std::fs::{self, OpenOptions};
+use std::fs::{self, File, OpenOptions};
 use std::io;
+use std::os::fd::AsRawFd;
 use std::os::unix::fs::{FileTypeExt, OpenOptionsExt, PermissionsExt};
 use std::os::unix::process::CommandExt;
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, Instant};
 
 pub fn build_etc_hosts(hostname: &str) -> String {
@@ -260,6 +262,52 @@ pub fn seed_default_opencode_config(uid: u32, gid: u32) -> io::Result<()> {
     )
 }
 
+fn ensure_user_dir_safe(dir: &Path, uid: u32, gid: u32) -> io::Result<()> {
+    ensure_no_symlink_components(dir)?;
+    let created_parent = dir
+        .parent()
+        .is_some_and(|p| fs::symlink_metadata(p).is_err());
+    let created_dir = fs::symlink_metadata(dir).is_err();
+    fs::create_dir_all(dir)?;
+    ensure_no_symlink_components(dir)?;
+    if created_parent && let Some(parent) = dir.parent() {
+        let _ = lchown_path(parent, uid, gid);
+    }
+    if created_dir {
+        let _ = lchown_path(dir, uid, gid);
+    }
+    Ok(())
+}
+
+/// Safely open a user-owned append log file without following symlinks or
+/// blocking on a guest-planted FIFO, and `fchown` the opened FD to `uid:gid`.
+pub fn open_safe_log_file(path: &Path, uid: u32, gid: u32) -> io::Result<File> {
+    ensure_no_symlink_components(path)?;
+    if let Some(parent) = path.parent()
+        && !parent.as_os_str().is_empty()
+    {
+        ensure_no_symlink_components(parent)?;
+        fs::create_dir_all(parent)?;
+    }
+    let file = OpenOptions::new()
+        .create(true)
+        .append(true)
+        .mode(0o644)
+        .custom_flags(libc::O_NOFOLLOW | libc::O_CLOEXEC | libc::O_NONBLOCK)
+        .open(path)?;
+    let meta = file.metadata()?;
+    if !meta.is_file() {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            format!("refusing non-regular log file {}", path.display()),
+        ));
+    }
+    if unsafe { libc::geteuid() } == 0 {
+        let _ = unsafe { libc::fchown(file.as_raw_fd(), uid, gid) };
+    }
+    Ok(file)
+}
+
 fn seed_default_opencode_config_at(
     template: &Path,
     config_dir: &Path,
@@ -272,6 +320,8 @@ fn seed_default_opencode_config_at(
         Err(err) => return Err(err),
     };
 
+    ensure_no_symlink_components(config_dir)?;
+
     // Never clobber an existing file or symlink (e.g. a user-edited or RO-mounted config).
     for name in ["opencode.json", "opencode.jsonc"] {
         match fs::symlink_metadata(config_dir.join(name)) {
@@ -281,23 +331,14 @@ fn seed_default_opencode_config_at(
         }
     }
 
-    let created_parent = config_dir
-        .parent()
-        .is_some_and(|p| fs::symlink_metadata(p).is_err());
-    let created_dir = fs::symlink_metadata(config_dir).is_err();
-    fs::create_dir_all(config_dir)?;
-    if created_parent && let Some(parent) = config_dir.parent() {
-        let _ = lchown_path(parent, uid, gid);
-    }
-    if created_dir {
-        let _ = lchown_path(config_dir, uid, gid);
-    }
+    ensure_user_dir_safe(config_dir, uid, gid)?;
 
     let target = config_dir.join("opencode.json");
     let mut file = match OpenOptions::new()
         .write(true)
         .create_new(true)
         .mode(0o600)
+        .custom_flags(libc::O_NOFOLLOW)
         .open(&target)
     {
         Ok(f) => f,
@@ -306,8 +347,12 @@ fn seed_default_opencode_config_at(
     };
     use std::io::Write;
     file.write_all(&contents)?;
-    drop(file);
-    lchown_path(&target, uid, gid)?;
+    if unsafe { libc::geteuid() } == 0 {
+        let rc = unsafe { libc::fchown(file.as_raw_fd(), uid, gid) };
+        if rc != 0 {
+            return Err(io::Error::last_os_error());
+        }
+    }
     Ok(())
 }
 
@@ -327,30 +372,17 @@ pub fn seed_default_opencode_service_config(
     )
 }
 
-fn ensure_opencode_config_dir(config_dir: &Path, uid: u32, gid: u32) -> io::Result<()> {
-    let created_parent = config_dir
-        .parent()
-        .is_some_and(|p| fs::symlink_metadata(p).is_err());
-    let created_dir = fs::symlink_metadata(config_dir).is_err();
-    fs::create_dir_all(config_dir)?;
-    if created_parent && let Some(parent) = config_dir.parent() {
-        let _ = lchown_path(parent, uid, gid);
-    }
-    if created_dir {
-        let _ = lchown_path(config_dir, uid, gid);
-    }
-    Ok(())
-}
-
 fn seed_default_opencode_service_config_at(
     config_dir: &Path,
     port: Option<u16>,
     uid: u32,
     gid: u32,
 ) -> io::Result<()> {
+    static TMP_SEQ: AtomicU64 = AtomicU64::new(0);
     let Some(port) = port else {
         return Ok(());
     };
+    ensure_no_symlink_components(config_dir)?;
     let target = config_dir.join("service.json");
     let mut map = match fs::symlink_metadata(&target) {
         Ok(meta) if meta.file_type().is_symlink() => return Ok(()),
@@ -386,26 +418,50 @@ fn seed_default_opencode_service_config_at(
         return Ok(());
     }
 
-    ensure_opencode_config_dir(config_dir, uid, gid)?;
+    ensure_user_dir_safe(config_dir, uid, gid)?;
     let mut bytes = serde_json::to_vec_pretty(&serde_json::Value::Object(map))
         .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))?;
     bytes.push(b'\n');
 
-    let tmp = config_dir.join(format!(".service.json.{}.tmp", std::process::id()));
-    let mut file = OpenOptions::new()
-        .write(true)
-        .create(true)
-        .truncate(true)
-        .mode(0o600)
-        .open(&tmp)?;
+    let mut tmp = None;
+    let mut opened = None;
+    for _ in 0..8 {
+        let seq = TMP_SEQ.fetch_add(1, Ordering::Relaxed);
+        let candidate = config_dir.join(format!(".service.json.{}.{seq}.tmp", std::process::id()));
+        match OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .mode(0o600)
+            .custom_flags(libc::O_NOFOLLOW)
+            .open(&candidate)
+        {
+            Ok(f) => {
+                tmp = Some(candidate);
+                opened = Some(f);
+                break;
+            }
+            Err(err) if err.kind() == io::ErrorKind::AlreadyExists => continue,
+            Err(err) => return Err(err),
+        }
+    }
+    let (Some(tmp), Some(mut file)) = (tmp, opened) else {
+        return Err(io::Error::new(
+            io::ErrorKind::AlreadyExists,
+            "could not allocate unique temp file for service.json",
+        ));
+    };
+
     use std::io::Write;
-    let write_res = file.write_all(&bytes);
+    let write_res = file.write_all(&bytes).and_then(|()| {
+        if unsafe { libc::geteuid() } == 0
+            && unsafe { libc::fchown(file.as_raw_fd(), uid, gid) } != 0
+        {
+            return Err(io::Error::last_os_error());
+        }
+        Ok(())
+    });
     drop(file);
     if let Err(err) = write_res {
-        let _ = fs::remove_file(&tmp);
-        return Err(err);
-    }
-    if let Err(err) = lchown_path(&tmp, uid, gid) {
         let _ = fs::remove_file(&tmp);
         return Err(err);
     }
@@ -506,6 +562,7 @@ fn seed_default_config_file_at(
         Err(err) => return Err(err),
     };
 
+    ensure_no_symlink_components(config_dir)?;
     // Never clobber an existing file or symlink (e.g. a user-edited or RO-mounted config).
     let target = config_dir.join(filename);
     match fs::symlink_metadata(&target) {
@@ -514,12 +571,13 @@ fn seed_default_config_file_at(
         Err(err) => return Err(err),
     }
 
-    ensure_opencode_config_dir(config_dir, uid, gid)?;
+    ensure_user_dir_safe(config_dir, uid, gid)?;
 
     let mut file = match OpenOptions::new()
         .write(true)
         .create_new(true)
         .mode(0o644)
+        .custom_flags(libc::O_NOFOLLOW)
         .open(&target)
     {
         Ok(f) => f,
@@ -528,13 +586,18 @@ fn seed_default_config_file_at(
     };
     use std::io::Write;
     file.write_all(&contents)?;
-    drop(file);
-    lchown_path(&target, uid, gid)?;
+    if unsafe { libc::geteuid() } == 0 {
+        let rc = unsafe { libc::fchown(file.as_raw_fd(), uid, gid) };
+        if rc != 0 {
+            return Err(io::Error::last_os_error());
+        }
+    }
     Ok(())
 }
 
 pub fn setup_runtime_dir(uid: u32, gid: u32) -> io::Result<PathBuf> {
     let runtime_dir = PathBuf::from(format!("/run/user/{uid}"));
+    ensure_no_symlink_components(&runtime_dir)?;
     fs::create_dir_all(&runtime_dir)?;
     fs::set_permissions(&runtime_dir, fs::Permissions::from_mode(0o700))?;
     // lchown does not follow a final symlink, and a failure must not leave
@@ -542,7 +605,9 @@ pub fn setup_runtime_dir(uid: u32, gid: u32) -> io::Result<PathBuf> {
     lchown_path(&runtime_dir, uid, gid)?;
 
     let state_dir = Path::new("/home/sanpedro/.local/state/sanpedro");
+    ensure_no_symlink_components(state_dir)?;
     fs::create_dir_all(state_dir)?;
+    ensure_no_symlink_components(state_dir)?;
     for path in [
         Path::new("/home/sanpedro/.local"),
         Path::new("/home/sanpedro/.local/state"),
@@ -640,23 +705,40 @@ pub fn detach_session(cmd: &mut Command) {
 }
 
 pub fn drop_privileges_pre_exec(cmd: &mut Command, uid: u32, gid: u32) {
-    if unsafe { libc::geteuid() } != 0 {
+    drop_privileges_and_chdir(cmd, uid, gid, None);
+}
+
+/// Drop root privileges (supplementary groups, gid, uid) and optionally `chdir`
+/// inside `pre_exec` so `chdir` never executes with `euid == 0`.
+pub fn drop_privileges_and_chdir(cmd: &mut Command, uid: u32, gid: u32, cwd: Option<&str>) {
+    let is_root = unsafe { libc::geteuid() } == 0;
+    let gids = if is_root {
+        resolve_supplementary_groups(uid, gid)
+    } else {
+        Vec::new()
+    };
+    let cwd_cstr = cwd.and_then(|p| std::ffi::CString::new(p).ok());
+    if !is_root && cwd_cstr.is_none() {
         return;
     }
-    // Resolve supplementary groups (wheel, audio, render, video, ...) BEFORE
-    // fork so `pre_exec` stays async-signal-safe without calling NSS initgroups.
-    let gids = resolve_supplementary_groups(uid, gid);
     unsafe {
         cmd.pre_exec(move || {
-            // Drop inherited root groups and apply the user's supplementary groups
-            // while euid is still 0, before setuid.
-            if libc::setgroups(gids.len(), gids.as_ptr()) != 0 {
-                return Err(io::Error::last_os_error());
+            if is_root {
+                // Drop inherited root groups and apply the user's supplementary groups
+                // while euid is still 0, before setuid.
+                if libc::setgroups(gids.len(), gids.as_ptr()) != 0 {
+                    return Err(io::Error::last_os_error());
+                }
+                if libc::setgid(gid) != 0 {
+                    return Err(io::Error::last_os_error());
+                }
+                if libc::setuid(uid) != 0 {
+                    return Err(io::Error::last_os_error());
+                }
             }
-            if libc::setgid(gid) != 0 {
-                return Err(io::Error::last_os_error());
-            }
-            if libc::setuid(uid) != 0 {
+            if let Some(ref c_cwd) = cwd_cstr
+                && libc::chdir(c_cwd.as_ptr()) != 0
+            {
                 return Err(io::Error::last_os_error());
             }
             Ok(())
@@ -693,17 +775,15 @@ pub fn start_session_dbus(runtime_dir: &Path, uid: u32, gid: u32) -> io::Result<
     }
     let addr = format!("unix:path={}", bus_sock.display());
     let log_path = Path::new("/home/sanpedro/.local/state/sanpedro/dbus.log");
-    let log = OpenOptions::new()
-        .create(true)
-        .append(true)
-        .open(log_path)?;
-    let _ = lchown_path(log_path, uid, gid);
+    let log = open_safe_log_file(log_path, uid, gid)?;
     let log_err = log.try_clone()?;
 
     let mut cmd = Command::new("/usr/bin/dbus-daemon");
     cmd.args(["--session", "--nofork", "--address", &addr])
+        .env_clear()
         .env("XDG_RUNTIME_DIR", runtime_dir)
         .env("HOME", "/home/sanpedro")
+        .env("USER", "sanpedro")
         .stdin(Stdio::null())
         .stdout(Stdio::from(log))
         .stderr(Stdio::from(log_err));
@@ -796,6 +876,8 @@ pub fn build_ip_commands(cfg: &GuestNetConfig) -> Vec<Vec<String>> {
 
 fn validate_iface_name(iface: &str) -> io::Result<()> {
     if iface.is_empty()
+        || iface == "."
+        || iface.starts_with('-')
         || iface.contains('/')
         || iface.contains("..")
         || iface.chars().any(|c| c.is_whitespace() || c == '\0')
@@ -848,16 +930,8 @@ pub fn setup_guest_network(net_config: Option<&GuestNetConfig>) -> io::Result<()
 
 fn open_audio_log(state_dir: &Path, name: &str, uid: u32, gid: u32) -> io::Result<fs::File> {
     let path = state_dir.join(format!("{name}.log"));
-    match OpenOptions::new().create(true).append(true).open(&path) {
-        Ok(file) => {
-            if let Err(err) = lchown_path(&path, uid, gid) {
-                eprintln!(
-                    "[sanpedro-agent] guest audio: chown {} warning: {err}",
-                    path.display()
-                );
-            }
-            Ok(file)
-        }
+    match open_safe_log_file(&path, uid, gid) {
+        Ok(file) => Ok(file),
         Err(_) => OpenOptions::new().write(true).open("/dev/null"),
     }
 }

@@ -1,4 +1,4 @@
-use crate::boot::drop_privileges_pre_exec;
+use crate::boot::{detach_session, drop_privileges_and_chdir};
 use crate::reaper::child_reaper;
 use sanpedro_proto::boot::BootConfig;
 use sanpedro_proto::codec::{decode_b64, encode_b64, read_frame, write_frame};
@@ -89,15 +89,11 @@ fn prepare_command(
     argv: &[String],
     boot: &BootConfig,
     runtime_dir: &Path,
-    cwd: Option<&str>,
     extra_env: &BTreeMap<String, String>,
 ) -> Command {
     let env = build_child_env(boot, runtime_dir, extra_env);
     let mut cmd = Command::new(&argv[0]);
-    cmd.args(&argv[1..])
-        .env_clear()
-        .envs(&env)
-        .current_dir(cwd.unwrap_or("/workspace"));
+    cmd.args(&argv[1..]).env_clear().envs(&env);
     cmd
 }
 
@@ -119,11 +115,17 @@ where
         return Ok(());
     }
 
-    let mut cmd = prepare_command(argv, boot, runtime_dir, cwd, extra_env);
+    let mut cmd = prepare_command(argv, boot, runtime_dir, extra_env);
     cmd.stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped());
-    drop_privileges_pre_exec(&mut cmd, boot.uid, boot.gid);
+    detach_session(&mut cmd);
+    drop_privileges_and_chdir(
+        &mut cmd,
+        boot.uid,
+        boot.gid,
+        Some(cwd.unwrap_or("/workspace")),
+    );
 
     let (mut child, exit_rx) = match child_reaper().spawn_registered(&mut cmd) {
         Ok(spawned) => spawned,
@@ -187,12 +189,17 @@ fn relay_piped_input<R: BufRead>(
                 }
             }
             ClientMessage::StdinEof => {
+                // Close stdin pipe without exiting the loop so late Signal frames
+                // still reach long-running commands with closed stdin.
                 stdin.take();
-                break;
             }
             // Skip once the child has exited so a reused pid is not signaled.
             ClientMessage::Signal { signum } if child_pid > 1 && !exited.load(Ordering::SeqCst) => unsafe {
-                let _ = libc::kill(child_pid, signum);
+                if libc::kill(-child_pid, signum) != 0
+                    && io::Error::last_os_error().raw_os_error() == Some(libc::ESRCH)
+                {
+                    let _ = libc::kill(child_pid, signum);
+                }
             },
             _ => {}
         }
@@ -300,11 +307,11 @@ where
     let (master, slave) = open_pty_pair(size, uid, gid)?;
     let slave_raw = slave.into_raw_fd();
 
-    let mut cmd = prepare_command(argv, boot, runtime_dir, cwd, extra_env);
+    let mut cmd = prepare_command(argv, boot, runtime_dir, extra_env);
     unsafe {
         cmd.pre_exec(move || claim_controlling_tty(slave_raw));
     }
-    drop_privileges_pre_exec(&mut cmd, uid, gid);
+    drop_privileges_and_chdir(&mut cmd, uid, gid, Some(cwd.unwrap_or("/workspace")));
 
     let (child, exit_rx) = match child_reaper().spawn_registered(&mut cmd) {
         Ok(spawned) => spawned,
@@ -321,7 +328,6 @@ where
     drop(child);
     let master_read = master.try_clone()?;
     let mut master_write = master;
-    let master_fd = master_write.as_raw_fd();
 
     let w_out = Arc::clone(&writer);
     let t_out = thread::spawn(move || relay_output(master_read, w_out, false));
@@ -331,13 +337,7 @@ where
     let exited_input = Arc::clone(&exited);
     // Detach the input relay so child exit does not block on host EOF.
     thread::spawn(move || {
-        relay_pty_input(
-            reader,
-            &mut master_write,
-            master_fd,
-            child_pid,
-            &exited_input,
-        );
+        relay_pty_input(reader, &mut master_write, child_pid, &exited_input);
     });
 
     let code = match exit_rx.recv() {
@@ -358,10 +358,10 @@ where
 fn relay_pty_input<R: BufRead>(
     mut reader: R,
     master_write: &mut File,
-    master_fd: RawFd,
     child_pid: libc::pid_t,
     exited: &AtomicBool,
 ) {
+    let master_fd = master_write.as_raw_fd();
     while let Ok(Some(msg)) = read_frame::<_, ClientMessage>(&mut reader) {
         match msg {
             ClientMessage::Stdin { data_b64 } => {
@@ -384,7 +384,8 @@ fn relay_pty_input<R: BufRead>(
                     }
                 }
             }
-            ClientMessage::StdinEof => break,
+            // Keep looping on StdinEof so Resize and Signal frames still apply.
+            ClientMessage::StdinEof => {}
             _ => {}
         }
     }

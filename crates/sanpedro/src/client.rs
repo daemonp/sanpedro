@@ -161,32 +161,36 @@ fn connect_unix_with_timeout(sock_path: &Path, timeout: Duration) -> io::Result<
                 thread::sleep(remaining.min(Duration::from_millis(20)));
             }
             Some(libc::EINPROGRESS) => {
-                let Some(remaining) = deadline.checked_duration_since(Instant::now()) else {
-                    return Err(io::Error::new(
-                        io::ErrorKind::TimedOut,
-                        "timed out connecting to unix socket",
-                    ));
-                };
-                let timeout_ms = remaining.as_millis().clamp(1, i32::MAX as u128) as libc::c_int;
-                let mut pfd = libc::pollfd {
-                    fd,
-                    events: libc::POLLOUT,
-                    revents: 0,
-                };
-                // SAFETY: `pfd` points to a valid single `pollfd`.
-                let poll_rc = unsafe { libc::poll(&mut pfd, 1, timeout_ms) };
-                if poll_rc == 0 {
-                    return Err(io::Error::new(
-                        io::ErrorKind::TimedOut,
-                        "timed out connecting to unix socket",
-                    ));
-                }
-                if poll_rc < 0 {
-                    let poll_err = io::Error::last_os_error();
-                    if poll_err.raw_os_error() == Some(libc::EINTR) {
-                        continue;
+                loop {
+                    let Some(remaining) = deadline.checked_duration_since(Instant::now()) else {
+                        return Err(io::Error::new(
+                            io::ErrorKind::TimedOut,
+                            "timed out connecting to unix socket",
+                        ));
+                    };
+                    let timeout_ms =
+                        remaining.as_millis().clamp(1, i32::MAX as u128) as libc::c_int;
+                    let mut pfd = libc::pollfd {
+                        fd,
+                        events: libc::POLLOUT,
+                        revents: 0,
+                    };
+                    // SAFETY: `pfd` points to a valid single `pollfd`.
+                    let poll_rc = unsafe { libc::poll(&mut pfd, 1, timeout_ms) };
+                    if poll_rc == 0 {
+                        return Err(io::Error::new(
+                            io::ErrorKind::TimedOut,
+                            "timed out connecting to unix socket",
+                        ));
                     }
-                    return Err(poll_err);
+                    if poll_rc < 0 {
+                        let poll_err = io::Error::last_os_error();
+                        if poll_err.raw_os_error() == Some(libc::EINTR) {
+                            continue;
+                        }
+                        return Err(poll_err);
+                    }
+                    break;
                 }
                 let mut so_error: libc::c_int = 0;
                 let mut opt_len = std::mem::size_of::<libc::c_int>() as libc::socklen_t;
@@ -322,7 +326,7 @@ impl AgentClient {
         write_frame(&mut self.writer, &ClientMessage::StdinEof)?;
 
         let mut stderr = Vec::new();
-        let mut exit_code = 1;
+        let mut exit_code: Option<i32> = None;
         while let Some(msg) = read_frame::<_, ServerMessage>(&mut self.reader)? {
             match msg {
                 ServerMessage::Stdout { .. } => {}
@@ -331,7 +335,7 @@ impl AgentClient {
                     stderr.extend_from_slice(&bytes);
                 }
                 ServerMessage::Exit { code } => {
-                    exit_code = code;
+                    exit_code = Some(code);
                     break;
                 }
                 ServerMessage::Error { message } => {
@@ -340,6 +344,8 @@ impl AgentClient {
                 _ => {}
             }
         }
+        let exit_code =
+            exit_code.context("guest agent disconnected before reporting process exit")?;
         Ok((exit_code, String::from_utf8_lossy(&stderr).into_owned()))
     }
 
@@ -390,6 +396,7 @@ impl AgentClient {
                             break;
                         }
                     }
+                    Err(err) if err.kind() == io::ErrorKind::Interrupted => continue,
                     Err(_) => break,
                 }
             }
@@ -397,7 +404,7 @@ impl AgentClient {
 
         let mut stdout = io::stdout();
         let mut stderr = io::stderr();
-        let mut exit_code = 1;
+        let mut exit_code: Option<i32> = None;
         while let Some(msg) = read_frame::<_, ServerMessage>(&mut self.reader)? {
             match msg {
                 ServerMessage::Stdout { data_b64 } => {
@@ -411,7 +418,7 @@ impl AgentClient {
                     stderr.flush()?;
                 }
                 ServerMessage::Exit { code } => {
-                    exit_code = code;
+                    exit_code = Some(code);
                     break;
                 }
                 ServerMessage::Error { message } => {
@@ -422,7 +429,7 @@ impl AgentClient {
             }
         }
         stdin_closed.store(true, Ordering::Relaxed);
-        Ok(exit_code)
+        exit_code.context("guest agent disconnected before reporting process exit")
     }
 
     pub fn exec_pty(
@@ -431,6 +438,23 @@ impl AgentClient {
         cwd: Option<String>,
         mut env: BTreeMap<String, String>,
     ) -> Result<i32> {
+        struct PtySessionCleanup {
+            done: Arc<AtomicBool>,
+            winch_thread: Option<thread::JoinHandle<()>>,
+            prev_sigwinch: libc::sighandler_t,
+        }
+        impl Drop for PtySessionCleanup {
+            fn drop(&mut self) {
+                self.done.store(true, Ordering::Relaxed);
+                if let Some(handle) = self.winch_thread.take() {
+                    let _ = handle.join();
+                }
+                unsafe {
+                    let _ = libc::signal(libc::SIGWINCH, self.prev_sigwinch);
+                }
+            }
+        }
+
         if !env.contains_key("TERM")
             && let Ok(term) = std::env::var("TERM")
         {
@@ -440,12 +464,12 @@ impl AgentClient {
         let _raw_guard = TerminalRawGuard::enter()?;
 
         WINCH_FLAG.store(false, Ordering::SeqCst);
-        unsafe {
-            let _ = libc::signal(
+        let prev_sigwinch = unsafe {
+            libc::signal(
                 libc::SIGWINCH,
                 handle_sigwinch as *const () as libc::sighandler_t,
-            );
-        }
+            )
+        };
 
         write_frame(
             &mut self.writer,
@@ -478,6 +502,11 @@ impl AgentClient {
                 thread::sleep(Duration::from_millis(50));
             }
         });
+        let _cleanup = PtySessionCleanup {
+            done: Arc::clone(&done),
+            winch_thread: Some(t_winch),
+            prev_sigwinch,
+        };
 
         let w_stdin = Arc::clone(&writer);
         let done_stdin = Arc::clone(&done);
@@ -504,13 +533,14 @@ impl AgentClient {
                             break;
                         }
                     }
+                    Err(err) if err.kind() == io::ErrorKind::Interrupted => continue,
                     Err(_) => break,
                 }
             }
         });
 
         let mut stdout = io::stdout();
-        let mut exit_code = 1;
+        let mut exit_code: Option<i32> = None;
         while let Some(msg) = read_frame::<_, ServerMessage>(&mut self.reader)? {
             match msg {
                 ServerMessage::Stdout { data_b64 } | ServerMessage::Stderr { data_b64 } => {
@@ -519,20 +549,16 @@ impl AgentClient {
                     stdout.flush()?;
                 }
                 ServerMessage::Exit { code } => {
-                    exit_code = code;
+                    exit_code = Some(code);
                     break;
                 }
                 ServerMessage::Error { message } => {
-                    done.store(true, Ordering::Relaxed);
-                    let _ = t_winch.join();
                     bail!("guest pty exec error: {message}");
                 }
                 _ => {}
             }
         }
-        done.store(true, Ordering::Relaxed);
-        let _ = t_winch.join();
-        Ok(exit_code)
+        exit_code.context("guest agent disconnected before reporting process exit")
     }
 }
 

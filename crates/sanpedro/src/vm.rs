@@ -34,12 +34,21 @@ use std::time::{Duration, Instant};
 pub fn parse_resolv_conf(contents: &str) -> Vec<String> {
     let mut out = Vec::new();
     for line in contents.lines() {
-        let trimmed = line.trim();
-        if let Some(rest) = trimmed.strip_prefix("nameserver") {
-            let addr = rest.trim();
-            if !addr.is_empty() && !addr.starts_with("127.") && addr != "::1" {
+        // Strip inline comments (`#` or `;`).
+        let no_comment = line.split(['#', ';']).next().unwrap_or("");
+        let mut tokens = no_comment.split_whitespace();
+        if tokens.next() != Some("nameserver") {
+            continue;
+        }
+        let Some(addr) = tokens.next() else {
+            continue;
+        };
+        if let Ok(ip) = addr.parse::<std::net::IpAddr>() {
+            if !ip.is_loopback() && !ip.is_unspecified() {
                 out.push(addr.to_string());
             }
+        } else if !addr.is_empty() && !addr.starts_with("127.") && addr != "::1" {
+            out.push(addr.to_string());
         }
     }
     if out.is_empty() {
@@ -102,6 +111,38 @@ fn wait_until_unlocked(path: &Path, timeout: Duration) -> bool {
         }
         thread::sleep(Duration::from_millis(20));
     }
+}
+
+/// Check whether `pid` appears to be a `sanpedro` process (or the current
+/// binary, e.g. under `cargo test`) before `stop --force` sends signals.
+/// Prevents killing an unrelated process if `vm.pid` was recycled.
+fn pid_looks_like_sanpedro(pid: u32) -> bool {
+    let proc_dir = PathBuf::from(format!("/proc/{pid}"));
+    if let Ok(exe) = fs::read_link(proc_dir.join("exe")) {
+        if let Ok(self_exe) = std::env::current_exe()
+            && exe == self_exe
+        {
+            return true;
+        }
+        if let Some(name) = exe.file_name().and_then(|n| n.to_str())
+            && name.starts_with("sanpedro")
+        {
+            return true;
+        }
+    }
+    if let Ok(cmdline) = fs::read(proc_dir.join("cmdline"))
+        && let Some(arg0) = cmdline.split(|&b| b == 0).next()
+    {
+        let arg0 = String::from_utf8_lossy(arg0);
+        if Path::new(arg0.as_ref())
+            .file_name()
+            .and_then(|n| n.to_str())
+            .is_some_and(|n| n.starts_with("sanpedro"))
+        {
+            return true;
+        }
+    }
+    false
 }
 
 fn signal_vm(pid: u32, sig: libc::c_int) {
@@ -582,11 +623,15 @@ pub fn run_krun_in_userns(
         )?;
     }
 
-    let nameservers = if proj.network.dns.is_empty() {
+    let mut nameservers = if proj.network.dns.is_empty() {
         read_host_nameservers()
     } else {
         proj.network.dns.clone()
     };
+    if proj.net == NetMode::Passt && !proj.network.ipv6 {
+        nameservers
+            .retain(|ns| !matches!(ns.parse::<std::net::IpAddr>(), Ok(std::net::IpAddr::V6(_))));
+    }
     let boot_cfg = BootConfig {
         project_name: proj.name.clone(),
         hostname: format!("sanpedro-{}", proj.name),
@@ -896,6 +941,22 @@ pub fn start_vm(
         thread::sleep(Duration::from_millis(100));
     }
 
+    // Timed out waiting for the guest agent; terminate the detached runner so
+    // it does not linger holding vm.lock and blocking retries.
+    signal_vm(child.id(), libc::SIGTERM);
+    let kill_wait = Instant::now() + Duration::from_secs(2);
+    while Instant::now() < kill_wait {
+        if !matches!(child.try_wait(), Ok(None)) {
+            break;
+        }
+        thread::sleep(Duration::from_millis(50));
+    }
+    if matches!(child.try_wait(), Ok(None)) {
+        signal_vm(child.id(), libc::SIGKILL);
+        let _ = child.wait();
+    }
+    cleanup_stopped(paths);
+
     bail!(
         "timed out waiting for VM '{}' guest agent on {} (check {})",
         proj.name,
@@ -951,6 +1012,12 @@ fn stop_vm_within(
     }
 
     if let Some(pid) = read_pid(&paths.vm_pid) {
+        if !pid_looks_like_sanpedro(pid) {
+            bail!(
+                "refusing to signal PID {pid} from {}: process does not match sanpedro (stale pidfile or lock held by another operation)",
+                paths.vm_pid.display()
+            );
+        }
         signal_vm(pid, libc::SIGTERM);
         if !wait_until_unlocked(&paths.vm_lock, term) {
             signal_vm(pid, libc::SIGKILL);

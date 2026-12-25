@@ -15,12 +15,6 @@ pub const DEFAULT_PASST_IPV4_CIDR: &str = "10.0.2.15/24";
 pub const DEFAULT_PASST_IPV4_GATEWAY: &str = "10.0.2.2";
 
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub struct PortForward {
-    pub host_port: u16,
-    pub guest_port: u16,
-}
-
-#[derive(Debug, Clone, PartialEq, Eq)]
 #[allow(clippy::large_enum_variant)]
 pub enum NetBackend {
     Tsi,
@@ -60,13 +54,50 @@ pub fn has_loopback_ipv6() -> bool {
     std::net::TcpListener::bind("[::1]:0").is_ok()
 }
 
-/// Whether a passt `-t` TCP forward spec targets `port` as its guest port.
-/// Handles `[hostaddr/]<port>[:<guestport>]` and port ranges.
+fn port_spec_contains(spec: &str, port: u16) -> bool {
+    let mut included = false;
+    for raw_item in spec.split(',') {
+        let item = raw_item.trim();
+        if item.is_empty() {
+            continue;
+        }
+        let (negated, body) = match item.strip_prefix('~') {
+            Some(rest) => (true, rest),
+            None => (false, item),
+        };
+        let matched = if let Some((start_s, end_s)) = body.split_once('-') {
+            match (start_s.parse::<u16>(), end_s.parse::<u16>()) {
+                (Ok(start), Ok(end)) => start <= port && port <= end,
+                _ => false,
+            }
+        } else {
+            body.parse::<u16>().ok() == Some(port)
+        };
+        if matched {
+            included = !negated;
+        }
+    }
+    included
+}
+
+/// Whether a passt `-t` TCP forward spec targets `port` (either as guest port
+/// or by claiming `port` on the host, or via `all`/`none`).
+/// Handles `[hostaddr/]<ports>[:<guestports>]`, comma lists, and `a-b` ranges.
 fn forward_targets_port(spec: &str, port: u16) -> bool {
+    let trimmed = spec.trim();
+    if trimmed.eq_ignore_ascii_case("all") {
+        return true;
+    }
+    if trimmed.eq_ignore_ascii_case("none") {
+        return false;
+    }
     // Strip optional binding-address prefix (`127.0.0.1/`, `::1/`, `[::1]/`).
-    let ports = spec.rsplit_once('/').map_or(spec, |(_, ports)| ports);
-    let guest = ports.rsplit_once(':').map_or(ports, |(_, guest)| guest);
-    guest.parse::<u16>().ok() == Some(port)
+    let ports = trimmed.rsplit_once('/').map_or(trimmed, |(_, ports)| ports);
+    if let Some((host_ports, guest_ports)) = ports.rsplit_once(':') {
+        port_spec_contains(guest_ports, port) || port_spec_contains(host_ports, port)
+    } else {
+        port_spec_contains(ports, port)
+    }
 }
 
 fn forward_host_is_non_loopback(spec: &str) -> bool {
@@ -578,6 +609,11 @@ mod tests {
             ("[::1]/4101:4101", false),
             ("localhost/4101:4101", false),
             ("0.0.0.0/4101:4101", true),
+            ("0.0.0.0/4100-4110", true),
+            ("0.0.0.0/4100,4101,4102", true),
+            ("127.0.0.1/4100-4110", false),
+            ("none", false),
+            ("all", true),
             ("[::]/4101:4101", true),
             ("192.168.1.10/4101:4101", true),
             ("4101", true),

@@ -3,6 +3,7 @@ set -euo pipefail
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 REPO_ROOT="$(cd "${SCRIPT_DIR}/.." && pwd)"
+TARGET_DIR="${CARGO_TARGET_DIR:-${REPO_ROOT}/target}"
 DATA_DIR="${SANPEDRO_DATA_DIR:-${HOME}/.local/share/sanpedro}"
 BASE_DIR="${DATA_DIR}/rootfs/base"
 STAGING_DIR="${DATA_DIR}/rootfs/.base-staging.$$"
@@ -11,18 +12,36 @@ HOST_UID="${SANPEDRO_UID:-$(id -u)}"
 HOST_GID="${SANPEDRO_GID:-$(id -g)}"
 COMPRESS_LEVEL="${SANPEDRO_BTRFS_COMPRESS_LEVEL:-15}"
 
+if [[ "${HOST_UID}" == "0" ]]; then
+    echo "error: do not run rootfs/build.sh as root (SANPEDRO_UID must be non-zero)" >&2
+    exit 1
+fi
+
 if ! [[ "${COMPRESS_LEVEL}" =~ ^[0-9]+$ ]] || (( COMPRESS_LEVEL < 0 || COMPRESS_LEVEL > 15 )); then
     echo "error: SANPEDRO_BTRFS_COMPRESS_LEVEL must be an integer in 0..15 (got '${COMPRESS_LEVEL}')" >&2
     exit 1
 fi
 
-echo "[sanpedro-build] Building static musl sanpedro-agent..."
+echo "[sanpedro-build] Building static musl sanpedro-agent and host sanpedro CLI..."
 cargo build --manifest-path "${REPO_ROOT}/Cargo.toml" \
     --release --target x86_64-unknown-linux-musl -p sanpedro-agent
+cargo build --manifest-path "${REPO_ROOT}/Cargo.toml" \
+    --release -p sanpedro
 
-AGENT_BIN="${REPO_ROOT}/target/x86_64-unknown-linux-musl/release/sanpedro-agent"
+AGENT_BIN="${TARGET_DIR}/x86_64-unknown-linux-musl/release/sanpedro-agent"
+SANPEDRO_BIN="${TARGET_DIR}/release/sanpedro"
 if [[ ! -x "${AGENT_BIN}" ]]; then
     echo "error: expected static agent at ${AGENT_BIN}" >&2
+    exit 1
+fi
+if [[ ! -x "${SANPEDRO_BIN}" ]]; then
+    echo "error: expected sanpedro binary at ${SANPEDRO_BIN}" >&2
+    exit 1
+fi
+
+# Fail fast if subuid/subgid or newuidmap/newgidmap are not configured.
+if ! "${SANPEDRO_BIN}" __userns-exec -- true >/dev/null 2>&1; then
+    echo "error: userns preflight failed; ensure /etc/subuid, /etc/subgid, newuidmap, and newgidmap are configured" >&2
     exit 1
 fi
 
@@ -30,7 +49,6 @@ CTX_DIR="$(mktemp -d)"
 CID=""
 OLD_DIR=""
 BASE_SWAPPED=0
-SANPEDRO_BIN="${REPO_ROOT}/target/release/sanpedro"
 
 # Remove a rootfs tree/subvolume, preferring the custom user namespace when the
 # sanpedro helper is available so 100000-owned files can be deleted. Falls back to
@@ -77,18 +95,26 @@ cp "${SCRIPT_DIR}/chromium-flags.conf" "${CTX_DIR}/chromium-flags.conf"
 cp "${SCRIPT_DIR}/pipewire-virtio-snd.conf" "${CTX_DIR}/pipewire-virtio-snd.conf"
 cp "${AGENT_BIN}" "${CTX_DIR}/sanpedro-agent"
 mkdir -p "${CTX_DIR}/omarchy-keyring"
+WITH_OMARCHY_REPO=1
 for f in omarchy.gpg omarchy-trusted omarchy-revoked; do
     if [[ ! -f "/usr/share/pacman/keyrings/${f}" ]]; then
-        echo "error: missing /usr/share/pacman/keyrings/${f} on host" >&2
-        exit 1
+        WITH_OMARCHY_REPO=0
+        break
     fi
-    cp "/usr/share/pacman/keyrings/${f}" "${CTX_DIR}/omarchy-keyring/${f}"
 done
+if [[ "${WITH_OMARCHY_REPO}" == "1" ]]; then
+    for f in omarchy.gpg omarchy-trusted omarchy-revoked; do
+        cp "/usr/share/pacman/keyrings/${f}" "${CTX_DIR}/omarchy-keyring/${f}"
+    done
+else
+    echo "[sanpedro-build] Note: Omarchy host keyrings not found; building without [omarchy] pacman repo (opencode/claude/agy skipped)."
+fi
 
-echo "[sanpedro-build] Building Arch guest rootfs image (${IMAGE_TAG}, uid=${HOST_UID}, gid=${HOST_GID})..."
+echo "[sanpedro-build] Building Arch guest rootfs image (${IMAGE_TAG}, uid=${HOST_UID}, gid=${HOST_GID}, omarchy=${WITH_OMARCHY_REPO})..."
 podman build \
     --build-arg "SANPEDRO_UID=${HOST_UID}" \
     --build-arg "SANPEDRO_GID=${HOST_GID}" \
+    --build-arg "WITH_OMARCHY_REPO=${WITH_OMARCHY_REPO}" \
     -t "${IMAGE_TAG}" \
     -f "${CTX_DIR}/Containerfile" \
     "${CTX_DIR}"
@@ -104,12 +130,6 @@ else
 fi
 
 CID="$(podman create "${IMAGE_TAG}" /init.sanpedro)"
-echo "[sanpedro-build] Building sanpedro binary at ${SANPEDRO_BIN}..."
-cargo build --manifest-path "${REPO_ROOT}/Cargo.toml" --release -p sanpedro
-if [[ ! -x "${SANPEDRO_BIN}" ]]; then
-    echo "error: expected sanpedro binary at ${SANPEDRO_BIN}" >&2
-    exit 1
-fi
 
 echo "[sanpedro-build] Exporting rootfs into ${STAGING_DIR}..."
 # Extract inside San Pedro's custom userns (0 -> subuid 100000, HOST_UID -> HOST_UID)
@@ -129,16 +149,24 @@ podman export "${CID}" \
     is_btrfs="$3"
 
     # Verify critical guest binaries exist before swapping into place.
-    for rel in init.sanpedro usr/local/bin/sommelier usr/local/bin/browse usr/bin/waypipe usr/bin/chromium usr/bin/ghostty \
-               usr/bin/opencode usr/bin/opencode-desktop usr/bin/claude usr/bin/agy usr/bin/gh usr/bin/fido2-token \
-               usr/bin/top usr/bin/htop usr/bin/btop usr/bin/less usr/bin/tree usr/bin/lsof usr/bin/wl-copy \
-               usr/bin/vi usr/bin/vim etc/sudoers.d/sanpedro etc/pipewire/pipewire.conf.d/10-virtio-snd.conf \
-               usr/bin/wg usr/bin/wg-quick usr/bin/resolvconf usr/bin/nft usr/bin/wireplumber \
-               usr/bin/eza usr/local/bin/exa usr/bin/starship usr/bin/bat usr/bin/batdoc usr/bin/fzf \
-               usr/share/oh-my-zsh/oh-my-zsh.sh usr/share/sanpedro/zshrc usr/share/sanpedro/starship.toml \
-               usr/share/sanpedro/chromium-flags.conf usr/share/sanpedro/opencode.json \
-               usr/bin/python usr/bin/uv usr/bin/rustc usr/bin/cargo usr/bin/rust-analyzer \
-               usr/bin/llvm-config usr/bin/clang usr/bin/lld; do
+    required=(
+        init.sanpedro usr/local/bin/sommelier usr/local/bin/browse usr/bin/waypipe
+        usr/bin/chromium usr/bin/ghostty usr/bin/gh usr/bin/fido2-token
+        usr/bin/pipewire usr/bin/pipewire-pulse usr/bin/wireplumber usr/bin/dbus-daemon
+        usr/bin/Xwayland usr/bin/zsh usr/bin/ip
+        usr/bin/top usr/bin/htop usr/bin/btop usr/bin/less usr/bin/tree usr/bin/lsof usr/bin/wl-copy
+        usr/bin/vi usr/bin/vim etc/sudoers.d/sanpedro etc/pipewire/pipewire.conf.d/10-virtio-snd.conf
+        usr/bin/wg usr/bin/wg-quick usr/bin/resolvconf usr/bin/nft
+        usr/bin/eza usr/local/bin/exa usr/bin/starship usr/bin/bat usr/bin/batdoc usr/bin/fzf
+        usr/share/oh-my-zsh/oh-my-zsh.sh usr/share/sanpedro/zshrc usr/share/sanpedro/starship.toml
+        usr/share/sanpedro/chromium-flags.conf usr/share/sanpedro/opencode.json
+        usr/bin/python usr/bin/uv usr/bin/rustc usr/bin/cargo usr/bin/rust-analyzer
+        usr/bin/llvm-config usr/bin/clang usr/bin/lld
+    )
+    if [[ "${4}" == "1" ]]; then
+        required+=(usr/bin/opencode usr/bin/opencode-desktop usr/bin/claude usr/bin/agy)
+    fi
+    for rel in "${required[@]}"; do
         if [[ ! -e "${staging}/${rel}" ]]; then
             echo "error: expected guest binary /${rel} missing from exported rootfs" >&2
             exit 1
@@ -165,10 +193,10 @@ podman export "${CID}" \
             | xargs -0 -r btrfs filesystem defragment -czstd -L "${compress_level}" >/dev/null \
             || echo "[sanpedro-build] Warning: btrfs defragment reported skipped files"
     fi
-' bash "${STAGING_DIR}" "${COMPRESS_LEVEL}" "${IS_BTRFS}"
+' bash "${STAGING_DIR}" "${COMPRESS_LEVEL}" "${IS_BTRFS}" "${WITH_OMARCHY_REPO}"
 
 OLD_DIR="${DATA_DIR}/rootfs/.base-old.$$"
-if [[ -e "${BASE_DIR}" ]]; then
+if [[ -e "${BASE_DIR}" || -L "${BASE_DIR}" ]]; then
     mv "${BASE_DIR}" "${OLD_DIR}"
 fi
 if ! mv "${STAGING_DIR}" "${BASE_DIR}"; then

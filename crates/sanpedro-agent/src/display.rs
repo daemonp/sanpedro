@@ -1,6 +1,5 @@
-use crate::boot::{detach_session, drop_privileges_pre_exec};
+use crate::boot::{detach_session, drop_privileges_pre_exec, open_safe_log_file};
 use sanpedro_proto::boot::{BootConfig, DisplayMode, WAYPIPE_VSOCK_PORT};
-use std::fs::OpenOptions;
 use std::io;
 use std::path::Path;
 use std::process::{Child, Command, Stdio};
@@ -47,11 +46,14 @@ pub fn build_waypipe_args(title_prefix: &str) -> Vec<String> {
     args
 }
 
-fn wait_for_socket(path: &Path, timeout: Duration) -> bool {
+fn wait_for_socket(path: &Path, child: &mut Child, timeout: Duration) -> bool {
     let deadline = Instant::now() + timeout;
     while Instant::now() < deadline {
         if path.exists() {
             return true;
+        }
+        if !matches!(child.try_wait(), Ok(None)) {
+            return false;
         }
         thread::sleep(Duration::from_millis(50));
     }
@@ -79,14 +81,16 @@ pub fn start_display_bridge(cfg: &BootConfig, runtime_dir: &Path) -> io::Result<
         let _ = std::fs::remove_file(&wayland_sock);
     }
 
-    let log = OpenOptions::new()
-        .create(true)
-        .append(true)
-        .open("/home/sanpedro/.local/state/sanpedro/display.log")?;
+    let log = open_safe_log_file(
+        Path::new("/home/sanpedro/.local/state/sanpedro/display.log"),
+        cfg.uid,
+        cfg.gid,
+    )?;
     let log_err = log.try_clone()?;
 
     let mut cmd = Command::new(program);
     cmd.args(args)
+        .env_clear()
         .env("XDG_RUNTIME_DIR", runtime_dir)
         .env("HOME", "/home/sanpedro")
         .env("USER", "sanpedro")
@@ -96,12 +100,17 @@ pub fn start_display_bridge(cfg: &BootConfig, runtime_dir: &Path) -> io::Result<
     detach_session(&mut cmd);
     drop_privileges_pre_exec(&mut cmd, cfg.uid, cfg.gid);
 
-    let child = cmd.spawn()?;
-    let ready = wait_for_socket(&wayland_sock, Duration::from_secs(5));
+    let mut child = cmd.spawn()?;
+    let ready = wait_for_socket(&wayland_sock, &mut child, Duration::from_secs(5));
+    let child = if matches!(child.try_wait(), Ok(None)) {
+        Some(child)
+    } else {
+        None
+    };
     Ok(DisplayBridge {
         backend: cfg.display,
         ready,
-        child: Some(child),
+        child,
     })
 }
 

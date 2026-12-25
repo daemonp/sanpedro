@@ -31,6 +31,12 @@ pub const CTAPHID_ERR_OTHER: u8 = 0x7f;
 
 pub const CTAP2_CMD_MAKE_CREDENTIAL: u8 = 0x01;
 pub const CTAP2_CMD_GET_ASSERTION: u8 = 0x02;
+pub const CTAP2_CMD_GET_INFO: u8 = 0x04;
+pub const CTAP2_CMD_CLIENT_PIN: u8 = 0x06;
+pub const CTAP2_CMD_RESET: u8 = 0x07;
+pub const CTAP2_CMD_GET_NEXT_ASSERTION: u8 = 0x08;
+pub const CTAP2_CMD_SELECTION: u8 = 0x0b;
+pub const CTAP2_ERR_INVALID_COMMAND: u8 = 0x01;
 pub const CTAP2_ERR_OPERATION_DENIED: u8 = 0x27;
 
 pub const FIDO_USAGE_PAGE: u16 = 0xf1d0;
@@ -200,6 +206,27 @@ impl CtapHidAssembler {
         if is_init_packet(pkt) {
             let cmd = init_packet_cmd(pkt);
             let bcnt = u16::from_be_bytes([pkt[5], pkt[6]]) as usize;
+            if let Some(ref msg) = self.in_flight
+                && msg.cid != cid
+            {
+                // Do not let another channel clobber an active multi-packet
+                // reassembly; broadcast INIT (single packet) is allowed without
+                // disturbing the in-flight transaction.
+                if cid == CTAPHID_BROADCAST_CID
+                    && cmd == CTAPHID_CMD_INIT
+                    && bcnt <= CTAPHID_INIT_DATA_LEN
+                {
+                    return Ok(Some(CtapHidMessage {
+                        cid,
+                        cmd,
+                        payload: pkt[7..7 + bcnt].to_vec(),
+                    }));
+                }
+                return Err(AssemblyError {
+                    cid,
+                    code: CTAPHID_ERR_CHANNEL_BUSY,
+                });
+            }
             if bcnt > CTAPHID_MAX_PAYLOAD_LEN {
                 self.in_flight = None;
                 return Err(AssemblyError {
@@ -376,13 +403,22 @@ mod tests {
             }
         );
 
-        // Wrong CID mid-message reports CHANNEL_BUSY without dropping in-flight state.
+        // Wrong CID mid-message (both continuation and INIT packets) reports
+        // CHANNEL_BUSY without dropping in-flight state.
         let packets = fragment_ctaphid(42, CTAPHID_CMD_CBOR, &[1u8; 100]).unwrap();
         assert_eq!(asm.push(&packets[0]).unwrap(), None);
-        let mut intruder = packets[1];
-        set_packet_cid(&mut intruder, 99);
+        let mut intruder_cont = packets[1];
+        set_packet_cid(&mut intruder_cont, 99);
         assert_eq!(
-            asm.push(&intruder).unwrap_err(),
+            asm.push(&intruder_cont).unwrap_err(),
+            AssemblyError {
+                cid: 99,
+                code: CTAPHID_ERR_CHANNEL_BUSY
+            }
+        );
+        let intruder_init = fragment_ctaphid(99, CTAPHID_CMD_PING, b"hi").unwrap()[0];
+        assert_eq!(
+            asm.push(&intruder_init).unwrap_err(),
             AssemblyError {
                 cid: 99,
                 code: CTAPHID_ERR_CHANNEL_BUSY

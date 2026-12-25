@@ -27,7 +27,6 @@ if command -v starship >/dev/null 2>&1; then
 fi
 
 alias pacman='sudo pacman'
-alias grep='rg'
 
 if command -v eza >/dev/null 2>&1; then
   alias l='eza'
@@ -37,11 +36,10 @@ if command -v eza >/dev/null 2>&1; then
 fi
 
 if command -v bat >/dev/null 2>&1; then
-  cat() {
-    bat --paging=never --plain "$@"
-  }
   alias more='bat --style=header,grid --paging=always'
   export MANPAGER="sh -c 'col -bx | bat -l man -p'"
 fi
 
-[[ ! -o interactive && ( -n $CLAUDECODE || -n $CODEX_THREAD_ID ) ]] && setopt sh_word_split no_nomatch no_equals
+if [[ ! -o interactive && ( -n ${CLAUDECODE:-} || -n ${CODEX_THREAD_ID:-} ) ]]; then
+  setopt sh_word_split no_nomatch no_equals
+fi

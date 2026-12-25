@@ -1,6 +1,9 @@
 use crate::mounts::cstr_path;
 use sanpedro_proto::boot::FIDO_VSOCK_PORT;
-use sanpedro_proto::fido::{CTAPHID_REPORT_LEN, FIDO_HID_REPORT_DESCRIPTOR, HidPacket};
+use sanpedro_proto::fido::{
+    CTAPHID_ERR_OTHER, CTAPHID_REPORT_LEN, FIDO_HID_REPORT_DESCRIPTOR, HidPacket, error_packet,
+    packet_cid,
+};
 use std::fs::{self, File, OpenOptions};
 use std::io::{self, Read, Write};
 use std::os::fd::{AsRawFd, FromRawFd, RawFd};
@@ -199,8 +202,10 @@ fn connect_host_vsock(port: u32) -> io::Result<File> {
     Ok(unsafe { File::from_raw_fd(fd) })
 }
 
-fn write_all_raw(file: &mut File, buf: &[u8]) -> io::Result<()> {
-    file.write_all(buf)
+fn send_uhid_ctap_error(uhid: &mut File, cid: u32, code: u8) {
+    let err_pkt = error_packet(cid, code);
+    let ev = encode_uhid_input2(&err_pkt);
+    let _ = uhid.write_all(&ev);
 }
 
 fn run_uhid_bridge(uid: u32, gid: u32, ready_tx: mpsc::SyncSender<Option<String>>) {
@@ -274,6 +279,16 @@ fn run_uhid_bridge(uid: u32, gid: u32, ready_tx: mpsc::SyncSender<Option<String>
             continue;
         }
 
+        if (fds[0].revents & (libc::POLLERR | libc::POLLHUP | libc::POLLNVAL)) != 0
+            && (fds[0].revents & libc::POLLIN) == 0
+        {
+            eprintln!(
+                "[sanpedro-agent] /dev/uhid poll hangup/error (revents={:#x})",
+                fds[0].revents
+            );
+            break;
+        }
+
         if (fds[0].revents & libc::POLLIN) != 0 {
             let n = match uhid.read(&mut ev_buf) {
                 Ok(0) => {
@@ -340,16 +355,22 @@ fn run_uhid_bridge(uid: u32, gid: u32, ready_tx: mpsc::SyncSender<Option<String>
                                 eprintln!(
                                     "[sanpedro-agent] failed to connect to host FIDO broker on vsock:{FIDO_VSOCK_PORT}: {err}"
                                 );
+                                send_uhid_ctap_error(
+                                    &mut uhid,
+                                    packet_cid(&pkt),
+                                    CTAPHID_ERR_OTHER,
+                                );
                                 continue;
                             }
                         }
                     }
                     if let Some(ref mut stream) = vsock
-                        && let Err(err) = write_all_raw(stream, &pkt)
+                        && let Err(err) = stream.write_all(&pkt)
                     {
                         eprintln!("[sanpedro-agent] FIDO vsock write failed: {err}");
                         vsock = None;
                         vsock_rx_len = 0;
+                        send_uhid_ctap_error(&mut uhid, packet_cid(&pkt), CTAPHID_ERR_OTHER);
                     }
                 }
                 UHID_GET_REPORT if n >= 8 => {
