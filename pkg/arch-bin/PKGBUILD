@@ -1,7 +1,7 @@
 # Maintainer: Damon Petta <d at disassemble dot net>
 
 pkgname=sanpedro-bin
-pkgver=0.1.0
+pkgver=0.1.1
 pkgrel=1
 pkgdesc='Self-governing libkrun microVM jails for agents, corporate stacks, and isolated work. Pre-compiled.'
 arch=('x86_64')
