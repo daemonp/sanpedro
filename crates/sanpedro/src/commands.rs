@@ -1,13 +1,14 @@
 use crate::cli::{
     AutostartAction, Command, DesktopAction, ImageCommand, KernelCommand, OpenCodeAction,
-    SessionConnect, session_connect,
+    SessionConnect, ShellKind, session_connect,
 };
 use crate::client::{AgentClient, is_stdin_tty, is_stdout_tty};
-use crate::config::{GlobalConfig, default_config_path, load_global_config};
+use crate::completions::{complete_words, completion_script, format_candidates};
+use crate::config::{GlobalConfig, MountSpec, default_config_path, load_global_config};
 use crate::lock::{is_vm_locked, read_pid};
 use crate::store::{
-    ProjectPaths, gc_storage, init_project, list_projects, load_project, remove_project,
-    upgrade_project,
+    InitOptions, ProjectPaths, gc_storage, init_project_with_options, list_projects, load_project,
+    remove_project, upgrade_project,
 };
 use crate::vm::{
     ensure_running, run_krun_in_userns, run_vm_in_process, start_opencode_service, start_vm,
@@ -181,9 +182,60 @@ fn build_kernel(global: &GlobalConfig, action: KernelCommand) -> Result<i32> {
     }
 }
 
-fn init(global: &GlobalConfig, name: &str, workspace: Option<&str>) -> Result<i32> {
-    let (proj, paths) = init_project(global, name, workspace)?;
-    println!("Initialized project '{}'", proj.name);
+fn parse_mount_flag(raw: &str) -> Result<MountSpec> {
+    let parts: Vec<&str> = raw.split(':').collect();
+    match parts.as_slice() {
+        [host, guest] if !host.is_empty() && !guest.is_empty() => Ok(MountSpec {
+            host: (*host).to_string(),
+            guest: (*guest).to_string(),
+            ro: true,
+        }),
+        [host, guest, mode] if !host.is_empty() && !guest.is_empty() => {
+            let ro = match *mode {
+                "ro" => true,
+                "rw" => false,
+                other => bail!("invalid mount mode '{other}' in '{raw}'; expected 'ro' or 'rw'"),
+            };
+            Ok(MountSpec {
+                host: (*host).to_string(),
+                guest: (*guest).to_string(),
+                ro,
+            })
+        }
+        _ => bail!(
+            "invalid --mount '{raw}': expected HOST:GUEST or HOST:GUEST:ro|rw (e.g. ~/.agents/skills:/home/sanpedro/.agents/skills:ro)"
+        ),
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn init(
+    global: &GlobalConfig,
+    name: &str,
+    workspace: Option<&str>,
+    net: Option<NetMode>,
+    display: Option<DisplayMode>,
+    cpus: Option<u8>,
+    ram_mib: Option<u32>,
+    raw_mounts: Vec<String>,
+) -> Result<i32> {
+    let mounts: Vec<MountSpec> = raw_mounts
+        .iter()
+        .map(|raw| parse_mount_flag(raw))
+        .collect::<Result<Vec<_>>>()?;
+    let (proj, paths) = init_project_with_options(
+        global,
+        name,
+        InitOptions {
+            workspace,
+            net,
+            display,
+            cpus,
+            ram_mib,
+            mounts,
+        },
+    )?;
+    println!("Initialized jail '{}'", proj.name);
     println!("  Config:    {}", paths.config_file.display());
     println!("  Rootfs:    {}", paths.rootfs.display());
     println!("  Home:      {}", paths.home.display());
@@ -191,12 +243,13 @@ fn init(global: &GlobalConfig, name: &str, workspace: Option<&str>) -> Result<i3
     println!("  OpenCode:  http://127.0.0.1:{}", proj.opencode.port);
     println!();
     println!(
-        "Credentials are isolated per client (never copied from host). Authenticate once inside the workspace:"
+        "Credentials are isolated per jail (never copied from host). Enter or authenticate inside:"
     );
-    println!("  sanpedro gh {} auth login", proj.name);
-    println!("  sanpedro claude {}", proj.name);
-    println!("  sanpedro agy {}", proj.name);
-    println!("  sanpedro opencode {}", proj.name);
+    println!("  sanpedro {}", proj.name);
+    println!("  sanpedro {} gh auth login", proj.name);
+    println!("  sanpedro {} claude", proj.name);
+    println!("  sanpedro {} agy", proj.name);
+    println!("  sanpedro {} opencode", proj.name);
     Ok(0)
 }
 
@@ -269,6 +322,16 @@ fn stop(global: &GlobalConfig, name: &str, force: bool) -> Result<i32> {
     Ok(0)
 }
 
+fn restart(global: &GlobalConfig, name: &str, force: bool) -> Result<i32> {
+    let (proj, paths) = load_project(global, name)?;
+    if is_vm_locked(&paths.vm_lock) {
+        stop_vm(&paths, force)?;
+    }
+    start_vm(global, &proj, &paths, false)?;
+    println!("Restarted VM '{}'", proj.name);
+    Ok(0)
+}
+
 fn shell(global: &GlobalConfig, policy: Option<SessionConnect>, name: &str) -> Result<i32> {
     let (proj, paths) = load_project(global, name)?;
     ensure_running(global, &proj, &paths)?;
@@ -293,13 +356,18 @@ fn exec(
     policy: Option<SessionConnect>,
     name: &str,
     cwd: Option<String>,
+    tty: bool,
     cmd: Vec<String>,
 ) -> Result<i32> {
     let (proj, paths) = load_project(global, name)?;
     ensure_running(global, &proj, &paths)?;
     let client = connect_agent(expect_policy(policy)?, &paths.agent_sock)?;
     let cwd = cwd.unwrap_or_else(|| "/workspace".into());
-    client.exec_piped(cmd, Some(cwd), BTreeMap::new())
+    if tty && is_stdin_tty() && is_stdout_tty() {
+        client.exec_pty(cmd, Some(cwd), BTreeMap::new())
+    } else {
+        client.exec_piped(cmd, Some(cwd), BTreeMap::new())
+    }
 }
 
 fn chromium_argv(proj: &crate::config::ProjectConfig, extra_args: &[String]) -> Vec<String> {
@@ -483,7 +551,7 @@ fn opencode_desktop(
     require_gui_display(&proj, &paths)?;
     if !paths.rootfs.join("usr/bin/opencode-desktop").exists() {
         bail!(
-            "opencode-desktop is not installed in '{}' rootfs; run `sanpedro stop {} && sanpedro upgrade {}` after `sanpedro image build`",
+            "opencode-desktop is not installed in '{}' rootfs; run `sanpedro {} stop && sanpedro {} upgrade` after `sanpedro image build`",
             proj.name,
             proj.name,
             proj.name
@@ -642,11 +710,11 @@ fn desktop(global: &GlobalConfig, name: &str, action: DesktopAction) -> Result<i
                 .display()
                 .to_string();
             let chromium_exec =
-                format_desktop_exec(&[bin.clone(), "chrome".into(), proj.name.clone()]);
+                format_desktop_exec(&[bin.clone(), proj.name.clone(), "chrome".into()]);
             let ghostty_exec =
-                format_desktop_exec(&[bin.clone(), "term".into(), proj.name.clone()]);
+                format_desktop_exec(&[bin.clone(), proj.name.clone(), "term".into()]);
             let opencode_desktop_exec =
-                format_desktop_exec(&[bin, "opencode-desktop".into(), proj.name.clone()]);
+                format_desktop_exec(&[bin, proj.name.clone(), "opencode".into(), "desktop".into()]);
             fs::write(
                 &chromium_file,
                 format!(
@@ -943,6 +1011,22 @@ fn vm_run(global: &GlobalConfig, name: &str) -> Result<i32> {
     Ok(0)
 }
 
+fn completions(shell: ShellKind) -> Result<i32> {
+    print!("{}", completion_script(shell));
+    Ok(0)
+}
+
+fn complete(
+    global: &GlobalConfig,
+    shell: ShellKind,
+    cword: usize,
+    words: &[String],
+) -> Result<i32> {
+    let candidates = complete_words(global, cword, words);
+    print!("{}", format_candidates(shell, &candidates));
+    Ok(0)
+}
+
 pub fn dispatch(command: Command) -> Result<i32> {
     let policy = session_connect(&command);
     let global = load_global_config(&default_config_path())?;
@@ -950,16 +1034,38 @@ pub fn dispatch(command: Command) -> Result<i32> {
     match command {
         Command::Image { action } => build_image(&global, action),
         Command::Kernel { action } => build_kernel(&global, action),
-        Command::Init { name, workspace } => init(&global, &name, workspace.as_deref()),
+        Command::Init {
+            name,
+            workspace,
+            net,
+            display,
+            cpus,
+            ram_mib,
+            mounts,
+        } => init(
+            &global,
+            &name,
+            workspace.as_deref(),
+            net,
+            display,
+            cpus,
+            ram_mib,
+            mounts,
+        ),
         Command::List => list(&global),
         Command::Status { name } => status(&global, policy, name),
         Command::Start { name, foreground } => start(&global, &name, foreground),
         Command::Stop { name, force } => stop(&global, &name, force),
+        Command::Restart { name, force } => restart(&global, &name, force),
         Command::Shell { name } => shell(&global, policy, &name),
-        Command::Exec { name, cwd, cmd } => exec(&global, policy, &name, cwd, cmd),
+        Command::Exec {
+            name,
+            cwd,
+            tty,
+            cmd,
+        } => exec(&global, policy, &name, cwd, tty, cmd),
         Command::Chrome { name, url } => chrome(&global, policy, &name, url),
         Command::Term { name, cmd } => term(&global, policy, &name, cmd),
-        Command::OpencodeDesktop { name, args } => opencode_desktop(&global, policy, &name, args),
         Command::Autostart { name, action } => autostart(&global, &name, action),
         Command::Desktop { name, action } => desktop(&global, &name, action),
         Command::Opencode { name, action } => opencode(&global, policy, &name, action),
@@ -971,6 +1077,12 @@ pub fn dispatch(command: Command) -> Result<i32> {
         Command::Upgrade { name } => upgrade(&global, &name),
         Command::Gc { dry_run, no_podman } => gc(&global, dry_run, no_podman),
         Command::Rm { name, yes } => remove(&global, &name, yes),
+        Command::Completions { shell } => completions(shell),
+        Command::Complete {
+            shell,
+            cword,
+            words,
+        } => complete(&global, shell, cword, &words),
         Command::VmRun { name } => vm_run(&global, &name),
         Command::UsernsExec { args } => {
             let code = crate::userns::userns_exec_main(&args)?;

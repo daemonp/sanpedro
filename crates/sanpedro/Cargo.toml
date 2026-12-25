@@ -1,6 +1,6 @@
 [package]
 name = "sanpedro"
-description = "Isolated per-project Arch Linux microVM workspaces powered by libkrun"
+description = "Self-governing libkrun microVM jails for agents, corporate stacks, and isolated work"
 version.workspace = true
 edition.workspace = true
 license.workspace = true

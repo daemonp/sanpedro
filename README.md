@@ -1,13 +1,17 @@
 # San Pedro
 
-Isolated per-client Arch Linux microVM workspaces powered by [`libkrun`](https://github.com/containers/libkrun), designed for consulting and multi-tenant engineering on a Linux/Wayland host (Hyprland / Omarchy).
+An open-air prison for autonomous agents, corporate compliance stacks, and anything else you don't trust with your host.
 
-Each project gets its own:
+Named after El Penal de San Pedro in La Paz — where the guards hold the outer wall and the residents govern everything inside — `sanpedro` puts each environment inside its own Arch Linux microVM powered by [`libkrun`](https://github.com/containers/libkrun). Every jail gets a real KVM boundary, a copy-on-write rootfs, an isolated home directory, and native Wayland windows, with zero host credentials mounted.
+
+Give an autonomous coding agent full root inside its own cell. Hand an intrusive corporate VPN, endpoint sensor, or locked-down browser profile a pristine Linux host it can police to its heart's content — while your actual machine stays sovereign. Separate identities, clients, and blast radii without dual-booting, carrying a second laptop, or letting someone else's tooling colonize your host.
+
+Each jail gets its own:
 - Copy-on-write btrfs rootfs snapshot (recompressed with `zstd:15` at image build time)
 - Persistent, isolated `/home/sanpedro` — **no host credentials are shared**
 - Persistent `/workspace` (managed directory or host bind mount)
 - Dedicated OpenCode server port and random password
-- Distinct Wayland app-id / Hyprland window class (`sanpedro-<name>`)
+- Distinct Wayland app-id / window class (`sanpedro-<name>`) for compositor rules (e.g. Hyprland)
 - Optional shared physical YubiKey FIDO2/WebAuthn device via virtual UHID + host CTAP2 broker
 
 For step-by-step project setup instructions tailored for AI agents, see [.agents/skills/sanpedro-setup-project/SKILL.md](.agents/skills/sanpedro-setup-project/SKILL.md).
@@ -17,7 +21,7 @@ For step-by-step project setup instructions tailored for AI agents, see [.agents
 ## Architecture
 
 ```text
-Host (Linux / Wayland / Hyprland)
+Host (Linux / Wayland)
 ├── sanpedro CLI (crates/sanpedro)
 │   ├── loads libkrun dynamically via libloading (krun_ffi.rs)
 │   ├── spawns detached runner (`sanpedro __vm-run <name>`) with vm.lock flock

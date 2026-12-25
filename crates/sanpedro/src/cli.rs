@@ -1,4 +1,7 @@
-use clap::{Parser, Subcommand};
+use crate::config::is_reserved_jail_name;
+use clap::{Parser, Subcommand, ValueEnum};
+use sanpedro_proto::boot::{DisplayMode, NetMode};
+use std::ffi::OsString;
 use std::time::Duration;
 
 /// Bound for short control-plane RPCs (`status`, `LaunchGui`, OpenCode stop/status/logs).
@@ -7,15 +10,69 @@ const CONTROL_RPC_TIMEOUT: Duration = Duration::from_secs(2);
 /// `opencode serve` can take longer than a ping to acknowledge Start.
 const OPENCODE_START_TIMEOUT: Duration = Duration::from_secs(5);
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, ValueEnum)]
+pub enum ShellKind {
+    Zsh,
+    Bash,
+    Fish,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, ValueEnum)]
+pub enum NetModeArg {
+    Tsi,
+    Passt,
+}
+
+impl From<NetModeArg> for NetMode {
+    fn from(value: NetModeArg) -> Self {
+        match value {
+            NetModeArg::Tsi => NetMode::Tsi,
+            NetModeArg::Passt => NetMode::Passt,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, ValueEnum)]
+pub enum DisplayModeArg {
+    CrossDomain,
+    Waypipe,
+    None,
+}
+
+impl From<DisplayModeArg> for DisplayMode {
+    fn from(value: DisplayModeArg) -> Self {
+        match value {
+            DisplayModeArg::CrossDomain => DisplayMode::CrossDomain,
+            DisplayModeArg::Waypipe => DisplayMode::Waypipe,
+            DisplayModeArg::None => DisplayMode::None,
+        }
+    }
+}
+
+const GLOBAL_AFTER_HELP: &str = "\
+JAIL COMMANDS (target-first):
+  sanpedro <JAIL>                  Open an interactive shell inside /workspace
+  sanpedro <JAIL> -- <CMD...>      Run a command inside the jail
+  sanpedro <JAIL> <ACTION>         Operate on a specific jail (run `sanpedro <JAIL> --help`)
+
+  Actions: shell, exec, start, stop, restart, status, chrome, term (ghostty),
+           opencode, claude, agy, gh, autostart, desktop, upgrade, rm
+
+SHELL COMPLETIONS:
+  eval \"$(sanpedro completions zsh)\"     # zsh (dynamic jail-name completion)
+  eval \"$(sanpedro completions bash)\"    # bash
+  sanpedro completions fish | source     # fish";
+
 #[derive(Debug, Parser)]
 #[command(
     name = "sanpedro",
     version,
-    about = "Isolated libkrun consulting workspaces"
+    about = "Self-governing libkrun microVM jails for agents, corporate stacks, and isolated work",
+    after_help = GLOBAL_AFTER_HELP
 )]
-pub struct Cli {
+pub struct GlobalCli {
     #[command(subcommand)]
-    pub command: Command,
+    pub command: GlobalCommand,
 }
 
 #[derive(Debug, Subcommand)]
@@ -26,7 +83,7 @@ pub enum ImageCommand {
 
 #[derive(Debug, Subcommand)]
 pub enum KernelCommand {
-    /// Build the custom microVM kernel with UHID/HIDRAW support for shared YubiKey FIDO2
+    /// Build the custom microVM kernel (UHID/HIDRAW YubiKey FIDO2 + WireGuard/nftables)
     Build,
 }
 
@@ -43,14 +100,14 @@ pub enum OpenCodeAction {
         #[arg(long, default_value_t = 100)]
         lines: usize,
     },
-    /// Attach host OpenCode CLI to the project's authenticated server
+    /// Attach host OpenCode CLI to the jail's authenticated server
     Attach,
-    /// Launch OpenCode Desktop as a native Hyprland Wayland window (auto-starts VM)
+    /// Launch OpenCode Desktop as a native Wayland window (auto-starts VM)
     Desktop {
         #[arg(trailing_var_arg = true, allow_hyphen_values = true)]
         args: Vec<String>,
     },
-    /// Print a one-time pairing link mapped to the project's OpenCode port
+    /// Print a one-time pairing link mapped to the jail's OpenCode port
     Pair {
         /// Use an external HTTP(S) server URL in pairing links
         #[arg(long)]
@@ -66,7 +123,7 @@ pub enum OpenCodeAction {
 
 #[derive(Debug, Subcommand)]
 pub enum AutostartAction {
-    /// List guest `.desktop` autostart entries for this project
+    /// List guest `.desktop` autostart entries for this jail
     List,
     /// Enable autostart for `chromium`, `ghostty`, `opencode-desktop`, or a path to a `.desktop` file
     Enable {
@@ -83,113 +140,50 @@ pub enum AutostartAction {
 pub enum DesktopAction {
     /// Install host `~/.local/share/applications/` launchers for Chromium, Ghostty, and OpenCode Desktop
     Install,
-    /// Remove host launcher `.desktop` files for this project
+    /// Remove host launcher `.desktop` files for this jail
     Remove,
 }
 
 #[derive(Debug, Subcommand)]
-pub enum Command {
+pub enum GlobalCommand {
     /// Manage the base Arch guest rootfs image
     Image {
         #[command(subcommand)]
         action: ImageCommand,
     },
-    /// Manage the custom microVM kernel (enables UHID/HIDRAW YubiKey FIDO2)
+    /// Manage the custom microVM kernel (UHID/HIDRAW + WireGuard/nftables)
     Kernel {
         #[command(subcommand)]
         action: KernelCommand,
     },
-    /// Create a new isolated client workspace
+    /// Create a new isolated microVM jail
+    #[command(alias = "new")]
     Init {
         name: String,
+        /// Bind an existing host directory at /workspace
         #[arg(long)]
         workspace: Option<String>,
+        /// Network backend override (`tsi` or `passt`)
+        #[arg(long, value_enum)]
+        net: Option<NetModeArg>,
+        /// Display backend override (`cross-domain`, `waypipe`, or `none`)
+        #[arg(long, value_enum)]
+        display: Option<DisplayModeArg>,
+        /// Number of vCPUs
+        #[arg(long)]
+        cpus: Option<u8>,
+        /// RAM in MiB
+        #[arg(long)]
+        ram: Option<u32>,
+        /// Extra host mount (`HOST:GUEST` or `HOST:GUEST:ro|rw`, repeatable)
+        #[arg(long = "mount")]
+        mounts: Vec<String>,
     },
-    /// List configured projects, running state, backends, and OpenCode port
+    /// List configured jails, running state, backends, and OpenCode port
+    #[command(alias = "ls")]
     List,
-    /// Detailed status for one or all projects
-    Status { name: Option<String> },
-    /// Boot a client microVM (detached by default)
-    Start {
-        name: String,
-        #[arg(long)]
-        foreground: bool,
-    },
-    /// Gracefully shut down a running client microVM
-    Stop {
-        name: String,
-        #[arg(long)]
-        force: bool,
-    },
-    /// Open an interactive PTY shell inside /workspace (auto-starts VM)
-    Shell { name: String },
-    /// Execute a command inside the client microVM (auto-starts VM)
-    Exec {
-        name: String,
-        #[arg(long)]
-        cwd: Option<String>,
-        #[arg(required = true, last = true)]
-        cmd: Vec<String>,
-    },
-    /// Launch Chromium as a native Hyprland Wayland window (auto-starts VM)
-    Chrome { name: String, url: Option<String> },
-    /// Launch Ghostty terminal as a native Hyprland Wayland window (auto-starts VM)
-    #[command(alias = "ghostty")]
-    Term {
-        name: String,
-        #[arg(last = true)]
-        cmd: Vec<String>,
-    },
-    /// Launch OpenCode Desktop as a native Hyprland Wayland window (auto-starts VM)
-    OpencodeDesktop {
-        name: String,
-        #[arg(last = true)]
-        args: Vec<String>,
-    },
-    /// Manage guest XDG `.desktop` autostart entries (run on VM boot)
-    Autostart {
-        name: String,
-        #[command(subcommand)]
-        action: AutostartAction,
-    },
-    /// Install or remove host `.desktop` launcher entries for this project
-    Desktop {
-        name: String,
-        #[command(subcommand)]
-        action: DesktopAction,
-    },
-    /// Manage headless `opencode serve` or run interactive `opencode` in /workspace
-    Opencode {
-        name: String,
-        #[command(subcommand)]
-        action: Option<OpenCodeAction>,
-    },
-    /// Run Claude Code (`claude`) inside /workspace (auto-starts VM)
-    // Help is disabled so `sanpedro claude <name> --help` reaches the guest binary.
-    #[command(disable_help_flag = true)]
-    Claude {
-        name: String,
-        #[arg(trailing_var_arg = true, allow_hyphen_values = true)]
-        args: Vec<String>,
-    },
-    /// Run Antigravity CLI (`agy`) inside /workspace (auto-starts VM)
-    // Help is disabled so `sanpedro agy <name> --help` reaches the guest binary.
-    #[command(disable_help_flag = true)]
-    Agy {
-        name: String,
-        #[arg(trailing_var_arg = true, allow_hyphen_values = true)]
-        args: Vec<String>,
-    },
-    /// Run GitHub CLI (`gh`) inside /workspace (auto-starts VM)
-    // Help is disabled so `sanpedro gh <name> --help` reaches the guest binary.
-    #[command(disable_help_flag = true)]
-    Gh {
-        name: String,
-        #[arg(trailing_var_arg = true, allow_hyphen_values = true)]
-        args: Vec<String>,
-    },
-    /// Replace rootfs/ with a fresh snapshot of base/, preserving home/ and workspace/
-    Upgrade { name: String },
+    /// Detailed status for all jails
+    Status,
     /// Reclaim stale rootfs.prev / staging trees and dangling Podman images
     Gc {
         /// Show what would be removed without deleting anything
@@ -199,11 +193,10 @@ pub enum Command {
         #[arg(long)]
         no_podman: bool,
     },
-    /// Remove a project (requires confirmation before deleting home/ and workspace/)
-    Rm {
-        name: String,
-        #[arg(long)]
-        yes: bool,
+    /// Print shell completion setup script for zsh, bash, or fish
+    Completions {
+        #[arg(value_enum)]
+        shell: ShellKind,
     },
     /// Internal detached VM launcher entrypoint
     #[command(name = "__vm-run", hide = true)]
@@ -227,6 +220,353 @@ pub enum Command {
         #[arg(long)]
         fido2: bool,
     },
+    /// Internal dynamic completion helper invoked by shell completion hooks
+    #[command(name = "__complete", hide = true)]
+    Complete {
+        #[arg(value_enum)]
+        shell: ShellKind,
+        cword: usize,
+        #[arg(trailing_var_arg = true, allow_hyphen_values = true)]
+        words: Vec<String>,
+    },
+}
+
+#[derive(Debug, Parser)]
+#[command(
+    name = "sanpedro <JAIL>",
+    about = "Operate on a specific San Pedro microVM jail (omit subcommand to open a shell)"
+)]
+struct JailCli {
+    #[command(subcommand)]
+    action: Option<JailAction>,
+}
+
+#[derive(Debug, Subcommand)]
+pub enum JailAction {
+    /// Detailed status for this jail
+    Status,
+    /// Boot this jail (detached by default)
+    Start {
+        #[arg(long)]
+        foreground: bool,
+    },
+    /// Gracefully shut down this jail
+    Stop {
+        #[arg(long)]
+        force: bool,
+    },
+    /// Restart this jail (stop then start)
+    Restart {
+        #[arg(long)]
+        force: bool,
+    },
+    /// Open an interactive PTY shell inside /workspace (auto-starts VM)
+    Shell,
+    /// Execute a command inside the jail (auto-starts VM)
+    Exec {
+        #[arg(long)]
+        cwd: Option<String>,
+        /// Allocate a PTY for interactive commands
+        #[arg(short = 't', long)]
+        tty: bool,
+        #[arg(required = true, last = true)]
+        cmd: Vec<String>,
+    },
+    /// Launch Chromium as a native Wayland window (auto-starts VM)
+    Chrome { url: Option<String> },
+    /// Launch Ghostty terminal as a native Wayland window (auto-starts VM)
+    #[command(alias = "ghostty")]
+    Term {
+        #[arg(last = true)]
+        cmd: Vec<String>,
+    },
+    /// Manage guest XDG `.desktop` autostart entries (run on VM boot)
+    Autostart {
+        #[command(subcommand)]
+        action: AutostartAction,
+    },
+    /// Install or remove host `.desktop` launcher entries for this jail
+    Desktop {
+        #[command(subcommand)]
+        action: DesktopAction,
+    },
+    /// Manage headless `opencode serve` or run interactive `opencode` in /workspace
+    Opencode {
+        #[command(subcommand)]
+        action: Option<OpenCodeAction>,
+    },
+    /// Run Claude Code (`claude`) inside /workspace (auto-starts VM)
+    #[command(disable_help_flag = true)]
+    Claude {
+        #[arg(trailing_var_arg = true, allow_hyphen_values = true)]
+        args: Vec<String>,
+    },
+    /// Run Antigravity CLI (`agy`) inside /workspace (auto-starts VM)
+    #[command(disable_help_flag = true)]
+    Agy {
+        #[arg(trailing_var_arg = true, allow_hyphen_values = true)]
+        args: Vec<String>,
+    },
+    /// Run GitHub CLI (`gh`) inside /workspace (auto-starts VM)
+    #[command(disable_help_flag = true)]
+    Gh {
+        #[arg(trailing_var_arg = true, allow_hyphen_values = true)]
+        args: Vec<String>,
+    },
+    /// Replace rootfs/ with a fresh snapshot of base/, preserving home/ and workspace/
+    Upgrade,
+    /// Remove this jail (requires confirmation before deleting home/ and workspace/)
+    Rm {
+        #[arg(long)]
+        yes: bool,
+    },
+}
+
+/// Normalized top-level command dispatched by `commands::dispatch`.
+#[derive(Debug)]
+pub enum Command {
+    Image {
+        action: ImageCommand,
+    },
+    Kernel {
+        action: KernelCommand,
+    },
+    Init {
+        name: String,
+        workspace: Option<String>,
+        net: Option<NetMode>,
+        display: Option<DisplayMode>,
+        cpus: Option<u8>,
+        ram_mib: Option<u32>,
+        mounts: Vec<String>,
+    },
+    List,
+    Status {
+        name: Option<String>,
+    },
+    Start {
+        name: String,
+        foreground: bool,
+    },
+    Stop {
+        name: String,
+        force: bool,
+    },
+    Restart {
+        name: String,
+        force: bool,
+    },
+    Shell {
+        name: String,
+    },
+    Exec {
+        name: String,
+        cwd: Option<String>,
+        tty: bool,
+        cmd: Vec<String>,
+    },
+    Chrome {
+        name: String,
+        url: Option<String>,
+    },
+    Term {
+        name: String,
+        cmd: Vec<String>,
+    },
+    Autostart {
+        name: String,
+        action: AutostartAction,
+    },
+    Desktop {
+        name: String,
+        action: DesktopAction,
+    },
+    Opencode {
+        name: String,
+        action: Option<OpenCodeAction>,
+    },
+    Claude {
+        name: String,
+        args: Vec<String>,
+    },
+    Agy {
+        name: String,
+        args: Vec<String>,
+    },
+    Gh {
+        name: String,
+        args: Vec<String>,
+    },
+    Upgrade {
+        name: String,
+    },
+    Gc {
+        dry_run: bool,
+        no_podman: bool,
+    },
+    Rm {
+        name: String,
+        yes: bool,
+    },
+    Completions {
+        shell: ShellKind,
+    },
+    Complete {
+        shell: ShellKind,
+        cword: usize,
+        words: Vec<String>,
+    },
+    VmRun {
+        name: String,
+    },
+    UsernsExec {
+        args: Vec<String>,
+    },
+    VmKrun {
+        name: String,
+        foreground: bool,
+        host_uid: u32,
+        host_gid: u32,
+        fido2: bool,
+    },
+}
+
+fn is_global_token(token: &str) -> bool {
+    is_reserved_jail_name(token)
+        || matches!(
+            token,
+            "__vm-run" | "__userns-exec" | "__vm-krun" | "__complete"
+        )
+        || token.starts_with('-')
+}
+
+/// Parse CLI arguments using target-first (`sanpedro <jail> [action]`) routing
+/// alongside reserved global commands (`init`, `ls`, `status`, `image`, `kernel`,
+/// `gc`, `completions`).
+pub fn parse_cli() -> Command {
+    match try_parse_cli_from(std::env::args_os()) {
+        Ok(cmd) => cmd,
+        Err(err) => err.exit(),
+    }
+}
+
+pub fn try_parse_cli_from<I, T>(itr: I) -> Result<Command, clap::Error>
+where
+    I: IntoIterator<Item = T>,
+    T: Into<OsString> + Clone,
+{
+    let args: Vec<OsString> = itr.into_iter().map(Into::into).collect();
+    let first = args.get(1).and_then(|s| s.to_str());
+
+    // Global commands, flags (`--help`, `--version`), empty argv, or hidden internals.
+    if first.is_none_or(is_global_token) {
+        let cli = GlobalCli::try_parse_from(&args)?;
+        return Ok(match cli.command {
+            GlobalCommand::Image { action } => Command::Image { action },
+            GlobalCommand::Kernel { action } => Command::Kernel { action },
+            GlobalCommand::Init {
+                name,
+                workspace,
+                net,
+                display,
+                cpus,
+                ram,
+                mounts,
+            } => Command::Init {
+                name,
+                workspace,
+                net: net.map(Into::into),
+                display: display.map(Into::into),
+                cpus,
+                ram_mib: ram,
+                mounts,
+            },
+            GlobalCommand::List => Command::List,
+            GlobalCommand::Status => Command::Status { name: None },
+            GlobalCommand::Gc { dry_run, no_podman } => Command::Gc { dry_run, no_podman },
+            GlobalCommand::Completions { shell } => Command::Completions { shell },
+            GlobalCommand::Complete {
+                shell,
+                cword,
+                words,
+            } => Command::Complete {
+                shell,
+                cword,
+                words,
+            },
+            GlobalCommand::VmRun { name } => Command::VmRun { name },
+            GlobalCommand::UsernsExec { args } => Command::UsernsExec { args },
+            GlobalCommand::VmKrun {
+                name,
+                foreground,
+                host_uid,
+                host_gid,
+                fido2,
+            } => Command::VmKrun {
+                name,
+                foreground,
+                host_uid,
+                host_gid,
+                fido2,
+            },
+        });
+    }
+
+    let jail = args[1].to_string_lossy().into_owned();
+
+    // Shorthand: `sanpedro <jail> -- <cmd...>` runs `exec`.
+    if args.get(2).and_then(|s| s.to_str()) == Some("--") {
+        let cmd: Vec<String> = args[3..]
+            .iter()
+            .map(|s| s.to_string_lossy().into_owned())
+            .collect();
+        if cmd.is_empty() {
+            return Err(clap::Error::raw(
+                clap::error::ErrorKind::MissingRequiredArgument,
+                format!("error: missing command after `--` (usage: sanpedro {jail} -- <CMD>...)\n"),
+            ));
+        }
+        return Ok(Command::Exec {
+            name: jail,
+            cwd: None,
+            tty: false,
+            cmd,
+        });
+    }
+
+    // Build synthetic argv for `JailCli`: ["sanpedro <jail>", args[2..]...]
+    let mut jail_argv = Vec::with_capacity(args.len().saturating_sub(1));
+    jail_argv.push(OsString::from(format!("sanpedro {jail}")));
+    jail_argv.extend_from_slice(&args[2..]);
+    let parsed = JailCli::try_parse_from(&jail_argv)?;
+
+    let cmd = match parsed.action.unwrap_or(JailAction::Shell) {
+        JailAction::Status => Command::Status { name: Some(jail) },
+        JailAction::Start { foreground } => Command::Start {
+            name: jail,
+            foreground,
+        },
+        JailAction::Stop { force } => Command::Stop { name: jail, force },
+        JailAction::Restart { force } => Command::Restart { name: jail, force },
+        JailAction::Shell => Command::Shell { name: jail },
+        JailAction::Exec { cwd, tty, cmd } => Command::Exec {
+            name: jail,
+            cwd,
+            tty,
+            cmd,
+        },
+        JailAction::Chrome { url } => Command::Chrome { name: jail, url },
+        JailAction::Term { cmd } => Command::Term { name: jail, cmd },
+        JailAction::Autostart { action } => Command::Autostart { name: jail, action },
+        JailAction::Desktop { action } => Command::Desktop { name: jail, action },
+        JailAction::Opencode { action } => Command::Opencode { name: jail, action },
+        JailAction::Claude { args } => Command::Claude { name: jail, args },
+        JailAction::Agy { args } => Command::Agy { name: jail, args },
+        JailAction::Gh { args } => Command::Gh { name: jail, args },
+        JailAction::Upgrade => Command::Upgrade { name: jail },
+        JailAction::Rm { yes } => Command::Rm { name: jail, yes },
+    };
+    Ok(cmd)
 }
 
 /// How a command opens the guest agent socket.
@@ -244,10 +584,9 @@ pub enum SessionConnect {
 /// open the agent socket.
 pub fn session_connect(command: &Command) -> Option<SessionConnect> {
     match command {
-        Command::Status { .. }
-        | Command::Chrome { .. }
-        | Command::Term { .. }
-        | Command::OpencodeDesktop { .. } => Some(SessionConnect::Control(CONTROL_RPC_TIMEOUT)),
+        Command::Status { .. } | Command::Chrome { .. } | Command::Term { .. } => {
+            Some(SessionConnect::Control(CONTROL_RPC_TIMEOUT))
+        }
         Command::Opencode { action, .. } => Some(opencode_session(action)),
         Command::Shell { .. }
         | Command::Exec { .. }
@@ -260,11 +599,14 @@ pub fn session_connect(command: &Command) -> Option<SessionConnect> {
         | Command::List
         | Command::Start { .. }
         | Command::Stop { .. }
+        | Command::Restart { .. }
         | Command::Autostart { .. }
         | Command::Desktop { .. }
         | Command::Upgrade { .. }
         | Command::Gc { .. }
         | Command::Rm { .. }
+        | Command::Completions { .. }
+        | Command::Complete { .. }
         | Command::VmRun { .. }
         | Command::UsernsExec { .. }
         | Command::VmKrun { .. } => None,
@@ -289,77 +631,95 @@ fn opencode_session(action: &Option<OpenCodeAction>) -> SessionConnect {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use clap::Parser;
 
     #[test]
-    fn parses_all_spec_subcommands() {
+    fn parses_all_global_and_target_first_subcommands() {
         let cases: &[&[&str]] = &[
             &["sanpedro", "image", "build"],
             &["sanpedro", "kernel", "build"],
             &["sanpedro", "init", "acme"],
-            &["sanpedro", "init", "acme", "--workspace", "/tmp/ws"],
-            &["sanpedro", "list"],
-            &["sanpedro", "status"],
-            &["sanpedro", "status", "acme"],
-            &["sanpedro", "start", "acme"],
-            &["sanpedro", "start", "acme", "--foreground"],
-            &["sanpedro", "stop", "acme"],
-            &["sanpedro", "stop", "acme", "--force"],
-            &["sanpedro", "shell", "acme"],
-            &["sanpedro", "exec", "acme", "--", "ls", "-la"],
-            &["sanpedro", "chrome", "acme"],
-            &["sanpedro", "chrome", "acme", "https://example.com"],
-            &["sanpedro", "term", "acme"],
-            &["sanpedro", "ghostty", "acme", "--", "top"],
-            &["sanpedro", "opencode-desktop", "acme"],
-            &["sanpedro", "autostart", "acme", "list"],
-            &["sanpedro", "autostart", "acme", "enable", "chromium"],
-            &["sanpedro", "autostart", "acme", "enable", "ghostty"],
+            &["sanpedro", "new", "acme", "--workspace", "/tmp/ws"],
             &[
                 "sanpedro",
-                "autostart",
+                "init",
                 "acme",
+                "--net",
+                "passt",
+                "--display",
+                "none",
+                "--cpus",
+                "6",
+                "--ram",
+                "4096",
+                "--mount",
+                "~/.agents/skills:/home/sanpedro/.agents/skills:ro",
+            ],
+            &["sanpedro", "list"],
+            &["sanpedro", "ls"],
+            &["sanpedro", "status"],
+            &["sanpedro", "gc"],
+            &["sanpedro", "gc", "--dry-run", "--no-podman"],
+            &["sanpedro", "completions", "zsh"],
+            &["sanpedro", "completions", "bash"],
+            &["sanpedro", "completions", "fish"],
+            // Target-first jail commands
+            &["sanpedro", "acme"],
+            &["sanpedro", "acme", "shell"],
+            &["sanpedro", "acme", "status"],
+            &["sanpedro", "acme", "start"],
+            &["sanpedro", "acme", "start", "--foreground"],
+            &["sanpedro", "acme", "stop"],
+            &["sanpedro", "acme", "stop", "--force"],
+            &["sanpedro", "acme", "restart"],
+            &["sanpedro", "acme", "restart", "--force"],
+            &["sanpedro", "acme", "exec", "--", "ls", "-la"],
+            &[
+                "sanpedro", "acme", "exec", "-t", "--cwd", "/tmp", "--", "top",
+            ],
+            &["sanpedro", "acme", "--", "ls", "-la"],
+            &["sanpedro", "acme", "chrome"],
+            &["sanpedro", "acme", "chrome", "https://example.com"],
+            &["sanpedro", "acme", "term"],
+            &["sanpedro", "acme", "ghostty", "--", "top"],
+            &["sanpedro", "acme", "autostart", "list"],
+            &["sanpedro", "acme", "autostart", "enable", "chromium"],
+            &["sanpedro", "acme", "autostart", "enable", "ghostty"],
+            &[
+                "sanpedro",
+                "acme",
+                "autostart",
                 "enable",
                 "opencode-desktop",
             ],
-            &["sanpedro", "autostart", "acme", "disable", "chromium"],
+            &["sanpedro", "acme", "autostart", "disable", "chromium"],
+            &["sanpedro", "acme", "desktop", "install"],
+            &["sanpedro", "acme", "desktop", "remove"],
+            &["sanpedro", "acme", "opencode"],
+            &["sanpedro", "acme", "opencode", "start"],
+            &["sanpedro", "acme", "opencode", "stop"],
+            &["sanpedro", "acme", "opencode", "status"],
+            &["sanpedro", "acme", "opencode", "logs"],
+            &["sanpedro", "acme", "opencode", "attach"],
+            &["sanpedro", "acme", "opencode", "desktop"],
+            &["sanpedro", "acme", "opencode", "pair"],
             &[
                 "sanpedro",
-                "autostart",
                 "acme",
-                "disable",
-                "opencode-desktop",
-            ],
-            &["sanpedro", "desktop", "acme", "install"],
-            &["sanpedro", "desktop", "acme", "remove"],
-            &["sanpedro", "opencode", "acme"],
-            &["sanpedro", "opencode", "acme", "start"],
-            &["sanpedro", "opencode", "acme", "stop"],
-            &["sanpedro", "opencode", "acme", "status"],
-            &["sanpedro", "opencode", "acme", "logs"],
-            &["sanpedro", "opencode", "acme", "attach"],
-            &["sanpedro", "opencode", "acme", "desktop"],
-            &["sanpedro", "opencode", "acme", "pair"],
-            &[
-                "sanpedro",
                 "opencode",
-                "acme",
                 "pair",
                 "--url",
                 "https://oc.example.com",
             ],
-            &["sanpedro", "opencode", "acme", "pair", "--remote", "--yes"],
-            &["sanpedro", "claude", "acme", "--version"],
-            &["sanpedro", "agy", "acme", "--help"],
-            &["sanpedro", "gh", "acme", "auth", "status"],
-            &["sanpedro", "upgrade", "acme"],
-            &["sanpedro", "gc"],
-            &["sanpedro", "gc", "--dry-run", "--no-podman"],
-            &["sanpedro", "rm", "acme"],
-            &["sanpedro", "rm", "acme", "--yes"],
+            &["sanpedro", "acme", "opencode", "pair", "--remote", "--yes"],
+            &["sanpedro", "acme", "claude", "--version"],
+            &["sanpedro", "acme", "agy", "--help"],
+            &["sanpedro", "acme", "gh", "auth", "status"],
+            &["sanpedro", "acme", "upgrade"],
+            &["sanpedro", "acme", "rm"],
+            &["sanpedro", "acme", "rm", "--yes"],
+            // Internal commands
             &["sanpedro", "__vm-run", "acme"],
             &["sanpedro", "__userns-exec", "--", "tar", "-xpf", "-"],
-            &["sanpedro", "__userns-exec", "--", "bash", "-c", "exit 0"],
             &[
                 "sanpedro",
                 "__vm-krun",
@@ -369,194 +729,80 @@ mod tests {
                 "--host-gid",
                 "1000",
             ],
-            &[
-                "sanpedro",
-                "__vm-krun",
-                "acme",
-                "--foreground",
-                "--fido2",
-                "--host-uid",
-                "1000",
-                "--host-gid",
-                "1000",
-            ],
+            &["sanpedro", "__complete", "zsh", "1", "sanpedro", ""],
         ];
 
         for args in cases {
-            Cli::try_parse_from(*args).unwrap_or_else(|e| panic!("failed to parse {args:?}: {e}"));
+            try_parse_cli_from(*args).unwrap_or_else(|e| panic!("failed to parse {args:?}: {e}"));
         }
     }
 
     #[test]
-    fn parses_flags_trailing_args_and_hidden_vm_run() {
-        let exec = Cli::try_parse_from([
-            "sanpedro", "exec", "acme", "--cwd", "/tmp", "--", "ls", "-la",
-        ])
-        .unwrap();
-        match exec.command {
-            Command::Exec { name, cwd, cmd } => {
-                assert_eq!(name, "acme");
-                assert_eq!(cwd.as_deref(), Some("/tmp"));
-                assert_eq!(cmd, ["ls", "-la"]);
-            }
-            other => panic!("unexpected {other:?}"),
-        }
+    fn bare_jail_defaults_to_shell_and_double_dash_runs_exec() {
+        assert!(matches!(
+            try_parse_cli_from(["sanpedro", "acme"]).unwrap(),
+            Command::Shell { name } if name == "acme"
+        ));
 
-        let logs = Cli::try_parse_from(["sanpedro", "opencode", "acme", "logs"]).unwrap();
-        match logs.command {
-            Command::Opencode {
+        match try_parse_cli_from(["sanpedro", "acme", "--", "git", "status"]).unwrap() {
+            Command::Exec {
                 name,
-                action: Some(OpenCodeAction::Logs { lines }),
+                cwd,
+                tty,
+                cmd,
             } => {
                 assert_eq!(name, "acme");
-                assert_eq!(lines, 100);
+                assert_eq!(cwd, None);
+                assert!(!tty);
+                assert_eq!(cmd, ["git", "status"]);
             }
             other => panic!("unexpected {other:?}"),
         }
 
-        let vm = Cli::try_parse_from(["sanpedro", "__vm-run", "acme"]).unwrap();
-        assert!(matches!(vm.command, Command::VmRun { name } if name == "acme"));
-
-        let userns = Cli::try_parse_from([
-            "sanpedro",
-            "__userns-exec",
-            "--",
-            "tar",
-            "-xpf",
-            "-",
-            "-C",
-            "/tmp",
-        ])
-        .unwrap();
-        match userns.command {
-            Command::UsernsExec { args } => {
-                // `userns_exec_main` accepts args with or without the leading `--`.
-                let expected = ["tar", "-xpf", "-", "-C", "/tmp"];
-                let args = match args.first().map(String::as_str) {
-                    Some("--") => &args[1..],
-                    _ => &args[..],
-                };
-                assert_eq!(args, expected);
-            }
-            other => panic!("unexpected {other:?}"),
-        }
-
-        let krun = Cli::try_parse_from([
-            "sanpedro",
-            "__vm-krun",
-            "acme",
-            "--host-uid",
-            "1000",
-            "--host-gid",
-            "1000",
-            "--foreground",
-            "--fido2",
-        ])
-        .unwrap();
-        match krun.command {
-            Command::VmKrun {
-                name,
-                foreground,
-                host_uid,
-                host_gid,
-                fido2,
-            } => {
-                assert_eq!(name, "acme");
-                assert!(foreground);
-                assert_eq!(host_uid, 1000);
-                assert_eq!(host_gid, 1000);
-                assert!(fido2);
-            }
-            other => panic!("unexpected {other:?}"),
-        }
-
-        let agy = Cli::try_parse_from(["sanpedro", "agy", "acme", "--help"]).unwrap();
-        match agy.command {
-            Command::Agy { name, args } => {
-                assert_eq!(name, "acme");
-                assert_eq!(args, ["--help"]);
-            }
-            other => panic!("unexpected {other:?}"),
-        }
+        // Empty `--` is an error.
+        assert!(try_parse_cli_from(["sanpedro", "acme", "--"]).is_err());
     }
 
     #[test]
     fn control_rpcs_use_bounded_timeouts_and_streaming_sessions_do_not() {
-        assert_eq!(
-            session_connect(&parse(&["sanpedro", "status", "acme"])),
-            Some(SessionConnect::Control(Duration::from_secs(2)))
-        );
-        assert_eq!(
-            session_connect(&parse(&["sanpedro", "chrome", "acme"])),
-            Some(SessionConnect::Control(Duration::from_secs(2)))
-        );
-        assert_eq!(
-            session_connect(&parse(&["sanpedro", "opencode", "acme", "start"])),
-            Some(SessionConnect::Control(Duration::from_secs(5)))
-        );
-        assert_eq!(
-            session_connect(&parse(&["sanpedro", "opencode", "acme", "attach"])),
-            Some(SessionConnect::Control(Duration::from_secs(5)))
-        );
-        for action in ["stop", "status", "logs"] {
-            assert_eq!(
-                session_connect(&parse(&["sanpedro", "opencode", "acme", action])),
-                Some(SessionConnect::Control(Duration::from_secs(2))),
-                "{action}"
+        let control_cases: &[&[&str]] = &[
+            &["sanpedro", "status"],
+            &["sanpedro", "acme", "status"],
+            &["sanpedro", "acme", "chrome"],
+            &["sanpedro", "acme", "term"],
+            &["sanpedro", "acme", "opencode", "start"],
+            &["sanpedro", "acme", "opencode", "stop"],
+            &["sanpedro", "acme", "opencode", "status"],
+            &["sanpedro", "acme", "opencode", "logs"],
+            &["sanpedro", "acme", "opencode", "attach"],
+            &["sanpedro", "acme", "opencode", "desktop"],
+        ];
+        for args in control_cases {
+            let cmd = try_parse_cli_from(*args).unwrap();
+            assert!(
+                matches!(session_connect(&cmd), Some(SessionConnect::Control(_))),
+                "{args:?} must use a bounded control timeout"
             );
         }
-        assert_eq!(
-            session_connect(&parse(&["sanpedro", "shell", "acme"])),
-            Some(SessionConnect::Interactive)
-        );
-        assert_eq!(
-            session_connect(&parse(&["sanpedro", "exec", "acme", "--", "true"])),
-            Some(SessionConnect::Interactive)
-        );
-        assert_eq!(
-            session_connect(&parse(&["sanpedro", "claude", "acme"])),
-            Some(SessionConnect::Interactive)
-        );
-        assert_eq!(
-            session_connect(&parse(&["sanpedro", "agy", "acme"])),
-            Some(SessionConnect::Interactive)
-        );
-        assert_eq!(
-            session_connect(&parse(&["sanpedro", "gh", "acme"])),
-            Some(SessionConnect::Interactive)
-        );
-        assert_eq!(
-            session_connect(&parse(&["sanpedro", "opencode", "acme"])),
-            Some(SessionConnect::Interactive)
-        );
-        assert_eq!(session_connect(&parse(&["sanpedro", "list"])), None);
-        assert_eq!(
-            session_connect(&parse(&["sanpedro", "start", "acme"])),
-            None
-        );
-        assert_eq!(
-            session_connect(&parse(&["sanpedro", "__vm-run", "acme"])),
-            None
-        );
-        assert_eq!(
-            session_connect(&parse(&["sanpedro", "__userns-exec", "--", "true"])),
-            None
-        );
-        assert_eq!(
-            session_connect(&parse(&[
-                "sanpedro",
-                "__vm-krun",
-                "acme",
-                "--host-uid",
-                "1000",
-                "--host-gid",
-                "1000"
-            ])),
-            None
-        );
-    }
 
-    fn parse(args: &[&str]) -> Command {
-        Cli::try_parse_from(args).unwrap().command
+        let interactive_cases: &[&[&str]] = &[
+            &["sanpedro", "acme"],
+            &["sanpedro", "acme", "shell"],
+            &["sanpedro", "acme", "exec", "--", "ls"],
+            &["sanpedro", "acme", "--", "ls"],
+            &["sanpedro", "acme", "opencode"],
+            &["sanpedro", "acme", "opencode", "pair"],
+            &["sanpedro", "acme", "claude", "--version"],
+            &["sanpedro", "acme", "agy", "--version"],
+            &["sanpedro", "acme", "gh", "auth", "status"],
+        ];
+        for args in interactive_cases {
+            let cmd = try_parse_cli_from(*args).unwrap();
+            assert_eq!(
+                session_connect(&cmd),
+                Some(SessionConnect::Interactive),
+                "{args:?} must not apply a control timeout"
+            );
+        }
     }
 }

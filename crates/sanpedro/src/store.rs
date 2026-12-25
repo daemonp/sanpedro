@@ -413,12 +413,57 @@ pub fn load_project(global: &GlobalConfig, name: &str) -> Result<(ProjectConfig,
     Ok((proj, paths))
 }
 
+#[derive(Debug, Default, Clone)]
+pub struct InitOptions<'a> {
+    pub workspace: Option<&'a str>,
+    pub net: Option<sanpedro_proto::boot::NetMode>,
+    pub display: Option<sanpedro_proto::boot::DisplayMode>,
+    pub cpus: Option<u8>,
+    pub ram_mib: Option<u32>,
+    pub mounts: Vec<crate::config::MountSpec>,
+}
+
 pub fn init_project(
     global: &GlobalConfig,
     name: &str,
     workspace_override: Option<&str>,
 ) -> Result<(ProjectConfig, ProjectPaths)> {
+    init_project_with_options(
+        global,
+        name,
+        InitOptions {
+            workspace: workspace_override,
+            ..InitOptions::default()
+        },
+    )
+}
+
+pub fn init_project_with_options(
+    global: &GlobalConfig,
+    name: &str,
+    opts: InitOptions<'_>,
+) -> Result<(ProjectConfig, ProjectPaths)> {
     validate_project_name(name)?;
+    if let Some(cpus) = opts.cpus
+        && cpus == 0
+    {
+        bail!("--cpus must be at least 1");
+    }
+    if let Some(ram) = opts.ram_mib
+        && ram < 256
+    {
+        bail!("--ram must be at least 256 MiB");
+    }
+    let home = crate::config::host_home_dir();
+    if let Some(ws) = opts.workspace
+        && !ws.is_empty()
+    {
+        crate::config::validate_workspace_path(ws, &home)?;
+    }
+    for mount in &opts.mounts {
+        crate::config::validate_mount_spec(mount, &home)?;
+    }
+
     let base = base_rootfs_dir(global);
     if !base.is_dir() {
         bail!(
@@ -427,7 +472,7 @@ pub fn init_project(
         );
     }
 
-    let paths = ProjectPaths::for_project(global, name, workspace_override);
+    let paths = ProjectPaths::for_project(global, name, opts.workspace);
     // `Path::exists` follows symlinks, so a dangling `projects/<name>` looks
     // free and a symlink to another directory would be written through.
     if fs::symlink_metadata(&paths.root).is_ok() {
@@ -435,12 +480,6 @@ pub fn init_project(
             "project '{name}' already exists at {}",
             paths.root.display()
         );
-    }
-
-    if let Some(ws) = workspace_override
-        && !ws.is_empty()
-    {
-        crate::config::validate_workspace_path(ws, &crate::config::host_home_dir())?;
     }
 
     let projects_dir = global.data_dir_path().join("projects");
@@ -466,7 +505,7 @@ pub fn init_project(
         }
     }
 
-    match finish_init_project(global, &base, &paths, name, workspace_override) {
+    match finish_init_project(global, &base, &paths, name, opts) {
         Ok(proj) => Ok((proj, paths)),
         Err(err) => {
             discard_partial_project(&paths);
@@ -480,7 +519,7 @@ fn finish_init_project(
     base: &Path,
     paths: &ProjectPaths,
     name: &str,
-    workspace_override: Option<&str>,
+    opts: InitOptions<'_>,
 ) -> Result<ProjectConfig> {
     let existing_ports: Vec<u16> = list_projects(global)?
         .into_iter()
@@ -490,13 +529,13 @@ fn finish_init_project(
     let password = generate_password()?;
     let proj = ProjectConfig {
         name: name.to_string(),
-        cpus: global.default_cpus,
-        ram_mib: global.default_ram_mib,
-        net: global.default_net,
-        display: global.default_display,
+        cpus: opts.cpus.unwrap_or(global.default_cpus),
+        ram_mib: opts.ram_mib.unwrap_or(global.default_ram_mib),
+        net: opts.net.unwrap_or(global.default_net),
+        display: opts.display.unwrap_or(global.default_display),
         clipboard: true,
         pipewire: true,
-        workspace_path: workspace_override.unwrap_or("").to_string(),
+        workspace_path: opts.workspace.unwrap_or("").to_string(),
         opencode: OpenCodeConfig {
             autostart: false,
             port,
@@ -509,7 +548,7 @@ fn finish_init_project(
         yubikey: YubiKeyConfig::default(),
         network: crate::config::NetworkConfig::default(),
         env: BTreeMap::new(),
-        mounts: Vec::new(),
+        mounts: opts.mounts,
     };
     write_new_project(global, base, paths, &proj)?;
     Ok(proj)
@@ -740,7 +779,7 @@ fn acquire_idle_vm_lock(path: &Path, name: &str, stop_hint: &str) -> Result<VmLo
     match VmLock::try_acquire(path) {
         Ok(lock) => Ok(lock),
         Err(err) if lock_error_is_contended(&err) => {
-            bail!("project '{name}' is currently running; run `sanpedro stop {name}` {stop_hint}");
+            bail!("project '{name}' is currently running; run `sanpedro {name} stop` {stop_hint}");
         }
         Err(err) => Err(err),
     }

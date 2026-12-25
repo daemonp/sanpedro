@@ -1,6 +1,7 @@
 pub mod cli;
 pub mod client;
 pub mod commands;
+pub mod completions;
 pub mod config;
 pub mod display;
 pub mod fido;

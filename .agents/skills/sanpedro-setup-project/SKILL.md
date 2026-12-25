@@ -1,11 +1,11 @@
 ---
 name: sanpedro-setup-project
-description: Use when creating, configuring, starting, upgrading, or troubleshooting an isolated San Pedro client microVM workspace in this repository (sanpedro init, project.toml, OpenCode server/pair, Ghostty/Chromium, .desktop autostart, host launchers, YubiKey FIDO2, or read-only mounts).
+description: Use when creating, configuring, starting, upgrading, or troubleshooting an isolated San Pedro microVM jail in this repository (sanpedro init, project.toml, OpenCode server/pair, Ghostty/Chromium, .desktop autostart, host launchers, YubiKey FIDO2, or read-only mounts).
 ---
 
-# Setting Up a San Pedro Project
+# Setting Up a San Pedro Jail
 
-San Pedro runs isolated per-client Arch Linux microVMs via `libkrun`. Each project gets its own btrfs rootfs snapshot, isolated `/home/sanpedro` (no host credentials shared), workspace mount, dedicated OpenCode server port, Hyprland window class, and optional shared YubiKey FIDO2/WebAuthn device.
+San Pedro runs self-governing Arch Linux microVM jails via `libkrun` — an open-air prison for autonomous agents, intrusive corporate stacks, or separate work identities. Each jail gets its own btrfs rootfs snapshot, isolated `/home/sanpedro` (no host credentials shared), workspace mount, dedicated OpenCode server port, Wayland window class, and optional shared YubiKey FIDO2/WebAuthn device.
 
 ## Prerequisites
 
