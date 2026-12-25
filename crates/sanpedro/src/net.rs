@@ -422,6 +422,7 @@ mod tests {
                 password: "pw".into(),
             },
             ssh: crate::config::SshConfig::default(),
+            proxy: crate::config::ProxyConfig::default(),
             window: WindowConfig {
                 class: "sanpedro-acme".into(),
                 title_prefix: "[acme] ".into(),

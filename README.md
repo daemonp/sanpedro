@@ -27,8 +27,10 @@ Host (Linux / Wayland)
 │   ├── spawns detached runner (`sanpedro __vm-run <name>`) with vm.lock flock
 │   ├── connects to guest agent over Unix socket <-> vsock:5000 (control/PTY/RPC)
 │   ├── optionally runs Waypipe sidecar on vsock:5001 (display = "waypipe")
-│   └── runs FIDO2 CTAP2 HID broker on vsock:5002 <-> host /dev/hidraw*
-│       (serialized across all VMs via ~/.local/share/sanpedro/run/fido2.lock)
+│   ├── runs FIDO2 CTAP2 HID broker on vsock:5002 <-> host /dev/hidraw*
+│   │   (serialized across all VMs via ~/.local/share/sanpedro/run/fido2.lock)
+│   └── optionally runs host SOCKS5 proxy sidecar on vsock:5003 (run/proxy.sock)
+│       sharing the jail's network/VPN/DNS stack with the host (RFC 1929 auth on host)
 │
 └── libkrun microVM (per project)
     ├── Kernel: ~/.local/share/sanpedro/kernel/vmlinux (custom 6.12.115 w/ UHID+HIDRAW)
@@ -50,6 +52,7 @@ Host (Linux / Wayland)
         ├── starts session dbus-daemon & display bridge (sommelier or waypipe)
         ├── registers virtual UHID FIDO2 device (`1050:0407`) when enabled
         ├── runs enabled XDG .desktop autostart entries when display_ready = true
+        ├── optionally serves RFC 1928 SOCKS5 CONNECT proxy on vsock:5003
         └── serves framed JSON RPC on vsock:5000 (exec, PTY, launch_gui, service, shutdown)
 ```
 
@@ -60,6 +63,7 @@ Host (Linux / Wayland)
 | `5000` | `CONTROL_VSOCK_PORT` | Host → guest control RPC, piped/PTY exec, GUI launch, service supervision, shutdown |
 | `5001` | `WAYPIPE_VSOCK_PORT` | Optional Waypipe display forwarding (`display = "waypipe"`) |
 | `5002` | `FIDO_VSOCK_PORT` | Guest `/dev/uhid` ↔ host CTAP2 HID broker (`run/fido.sock`) |
+| `5003` | `PROXY_VSOCK_PORT` | Opt-in host TCP → guest RFC 1928 SOCKS5 proxy (`run/proxy.sock`), bypassing guest IP kill-switches |
 
 ---
 
@@ -83,6 +87,7 @@ crates/
 │       ├── exec.rs         Piped and PTY command execution
 │       ├── fido.rs         /dev/uhid virtual FIDO2 device & vsock:5002 relay
 │       ├── mounts.rs       Virtual FS + virtiofs/overlay mount setup
+│       ├── proxy.rs        Guest RFC 1928 SOCKS5 server over vsock:5003
 │       ├── reaper.rs       Child process reaper (waitpid -1)
 │       ├── server.rs       vsock:5000 listener & request dispatch
 │       └── service.rs      Supervised background services & handle_launch_gui
@@ -100,6 +105,8 @@ crates/
         ├── lock.rs         Exclusive vm.lock flock & stale run-file cleanup
         ├── net.rs          Network backend planning (`tsi` and `passt` sidecar)
         ├── preflight.rs    Pre-boot validation (kernel, libkrun, mounts, display, passt/waypipe)
+        ├── proxy.rs        Host TCP SOCKS5 sidecar (RFC 1929 auth + vsock:5003 relay)
+        ├── ssh.rs          Opt-in unprivileged guest sshd config, key management & client config
         ├── store.rs        Jail CRUD, btrfs snapshots, port allocation, upgrades & rollback
         ├── userns.rs       Rootless passthrough user namespace (`newuidmap`/`newgidmap`)
         └── vm.rs           VM launch/stop lifecycle & OpenCode service sync
@@ -218,7 +225,7 @@ sanpedro acme edit
 | `sanpedro doctor [--json]` | Verify host prerequisites (KVM, libkrun, userns, btrfs, kernel, rootfs, Wayland, YubiKey) |
 | `sanpedro image build` | Build/rebuild the base Arch rootfs (`~/.local/share/sanpedro/rootfs/base`) |
 | `sanpedro kernel build` | Build the custom UHID + WireGuard/nftables kernel (`~/.local/share/sanpedro/kernel/vmlinux`) |
-| `sanpedro init <name> [--workspace DIR] [--net MODE] [--display MODE] [--cpus N] [--ram MIB] [--mount H:G[:ro\|rw]]` | Create a new microVM jail (alias: `new`) |
+| `sanpedro init <name> [--workspace DIR] [--net MODE] [--display MODE] [--cpus N] [--ram MIB] [--mount H:G[:ro\|rw]] [--ssh] [--ssh-key KEY] [--proxy]` | Create a new microVM jail (alias: `new`) |
 | `sanpedro ls [--json]` | List jails, running state, backends, and OpenCode ports (alias: `list`) |
 | `sanpedro status [--json]` | Detailed status for all jails |
 | `sanpedro gc [--dry-run] [--no-podman]` | Remove stale `rootfs.prev` / staging trees and prune dangling Podman images |
@@ -233,6 +240,7 @@ sanpedro acme edit
 | `sanpedro <jail> shell` | Interactive PTY zsh shell in `/workspace` |
 | `sanpedro <jail> exec [-t\|--tty] [--cwd DIR] -- <cmd>...` | Run a command inside the jail |
 | `sanpedro <jail> ssh [start\|stop\|status\|logs\|config\|key-add\|key-list\|key-rm]` | Connect via host `ssh` (or manage opt-in pubkey-only guest `sshd`) |
+| `sanpedro <jail> proxy [status\|url\|env]` | Print `socks5h://` URL, export shell proxy env vars, or check host proxy listener status |
 | `sanpedro <jail> start [--foreground]` | Boot a jail (detached by default) |
 | `sanpedro <jail> stop [--force]` | Gracefully shut down (or force-terminate) a running jail |
 | `sanpedro <jail> restart [--force]` | Stop (if running) and start a jail |
@@ -271,6 +279,8 @@ default_ram_mib = 8192
 default_net = "tsi"
 default_display = "cross-domain"
 opencode_port_base = 4101
+ssh_port_base = 2221
+proxy_port_base = 1081
 
 # [[mounts]]
 # host = "~/.agents/skills"
@@ -299,6 +309,13 @@ password = "<32-hex>"       # HTTP Basic auth & service.json password
 enabled = false             # opt-in pubkey-only guest sshd (persists host keys across upgrades)
 port = 2221                 # auto-allocated from global ssh_port_base (2221)
 authorized_keys = []        # managed via `sanpedro <jail> ssh key-add ~/.ssh/id_ed25519.pub`
+
+[proxy]
+enabled = false             # opt-in SOCKS5 proxy over vsock:5003 (bypasses guest VPN kill-switches)
+bind = "127.0.0.1"          # host bind IP (loopback by default)
+port = 1081                 # auto-allocated from global proxy_port_base (1081, >= 1024)
+username = ""               # optional RFC 1929 auth username (defaults to "sanpedro" if password is set)
+password = ""               # optional RFC 1929 auth password (enforced on host sidecar; never in BootConfig)
 
 [window]
 class = "sanpedro-acme"
@@ -338,7 +355,7 @@ San Pedro refuses to mount these host directories wholesale (even read-only) in 
 - `~/.config/gh`
 - `~/.config/chromium`
 
-Sensitive files (`project.toml`, `fido.sock`, `fido2.lock`, `waypipe.sock`, `passt.sock`, seeded `opencode.json` and `service.json`) use `0600` permissions inside `0700` runtime directories. The FIDO2 broker enforces a strict CTAPHID/CTAP2 allowlist (blocking legacy CTAP1/U2F, `LOCK`, `authenticatorReset`, `setPIN`/`changePIN`, `CredentialManagement`, and duplicate CBOR map keys).
+Sensitive files (`project.toml`, `fido.sock`, `fido2.lock`, `proxy.sock`, `waypipe.sock`, `passt.sock`, seeded `opencode.json` and `service.json`) use `0600` permissions inside `0700` runtime directories. The FIDO2 broker enforces a strict CTAPHID/CTAP2 allowlist (blocking legacy CTAP1/U2F, `LOCK`, `authenticatorReset`, `setPIN`/`changePIN`, `CredentialManagement`, and duplicate CBOR map keys). Optional SOCKS5 proxy credentials stay strictly on the host sidecar and are never written to `sanpedro-boot.json`.
 
 ---
 

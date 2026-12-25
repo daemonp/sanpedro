@@ -26,6 +26,7 @@ pub struct ProjectPaths {
     pub agent_sock: PathBuf,
     pub waypipe_sock: PathBuf,
     pub fido_sock: PathBuf,
+    pub proxy_sock: PathBuf,
     pub passt_sock: PathBuf,
     pub passt_log: PathBuf,
     pub vm_lock: PathBuf,
@@ -54,6 +55,7 @@ impl ProjectPaths {
             agent_sock: run_dir.join("agent.sock"),
             waypipe_sock: run_dir.join("waypipe.sock"),
             fido_sock: run_dir.join("fido.sock"),
+            proxy_sock: run_dir.join("proxy.sock"),
             passt_sock: run_dir.join("passt.sock"),
             passt_log: run_dir.join("passt.log"),
             vm_lock: run_dir.join("vm.lock"),
@@ -423,6 +425,7 @@ pub struct InitOptions<'a> {
     pub mounts: Vec<crate::config::MountSpec>,
     pub ssh_enabled: bool,
     pub ssh_authorized_keys: Vec<String>,
+    pub proxy_enabled: bool,
 }
 
 pub fn init_project(
@@ -533,8 +536,15 @@ fn finish_init_project(
         .map(|(proj, _)| proj.ssh.port)
         .filter(|&p| p > 0)
         .collect();
+    let existing_proxy_ports: Vec<u16> = existing
+        .iter()
+        .map(|(proj, _)| proj.proxy.port)
+        .filter(|&p| p > 0)
+        .collect();
     let port = allocate_opencode_port(global.opencode_port_base, &existing_ports);
     let ssh_port = allocate_opencode_port(global.ssh_port_base, &existing_ssh_ports);
+    let proxy_port =
+        allocate_opencode_port(global.proxy_port_base.max(1024), &existing_proxy_ports);
     let password = generate_password()?;
     let proj = ProjectConfig {
         name: name.to_string(),
@@ -554,6 +564,11 @@ fn finish_init_project(
             enabled: opts.ssh_enabled,
             port: ssh_port,
             authorized_keys: opts.ssh_authorized_keys,
+        },
+        proxy: crate::config::ProxyConfig {
+            enabled: opts.proxy_enabled,
+            port: proxy_port,
+            ..crate::config::ProxyConfig::default()
         },
         window: WindowConfig {
             class: format!("sanpedro-{name}"),
@@ -585,6 +600,27 @@ pub fn ensure_ssh_port(
         .collect();
     let port = allocate_opencode_port(global.ssh_port_base, &existing_ssh_ports);
     proj.ssh.port = port;
+    save_project_config(&paths.config_file, proj)?;
+    Ok(port)
+}
+
+/// Allocate and persist a unique SOCKS5 proxy port for jails whose `project.toml`
+/// predates `[proxy]` (where `proxy.port == 0`).
+pub fn ensure_proxy_port(
+    global: &GlobalConfig,
+    proj: &mut ProjectConfig,
+    paths: &ProjectPaths,
+) -> Result<u16> {
+    if proj.proxy.port > 0 {
+        return Ok(proj.proxy.port);
+    }
+    let existing_proxy_ports: Vec<u16> = list_projects(global)?
+        .into_iter()
+        .map(|(p, _)| p.proxy.port)
+        .filter(|&p| p > 0)
+        .collect();
+    let port = allocate_opencode_port(global.proxy_port_base.max(1024), &existing_proxy_ports);
+    proj.proxy.port = port;
     save_project_config(&paths.config_file, proj)?;
     Ok(port)
 }
@@ -1016,6 +1052,11 @@ mod tests {
 
         assert_eq!(p1.opencode.port, 4101);
         assert_eq!(p2.opencode.port, 4102);
+        assert_eq!(p1.proxy.port, 1081);
+        assert_eq!(p2.proxy.port, 1082);
+        assert!(!p1.proxy.enabled);
+        assert_eq!(p1.proxy.bind, "127.0.0.1");
+        assert_eq!(paths1.proxy_sock, paths1.run_dir.join("proxy.sock"));
         assert_ne!(p1.opencode.password, p2.opencode.password);
         assert_eq!(p1.opencode.password.len(), 32);
         assert!(p1.opencode.password.chars().all(|c| c.is_ascii_hexdigit()));
@@ -1041,6 +1082,34 @@ mod tests {
         assert_eq!(mode, 0o600);
         assert_eq!(list_projects(&global).unwrap().len(), 2);
         assert!(global.shared_dir_path().is_dir());
+    }
+
+    #[test]
+    fn init_with_proxy_and_ensure_proxy_port_allocates_unique_ports() {
+        let tmp = tempdir().unwrap();
+        let global = make_global(tmp.path());
+
+        let (p1, _paths1) = init_project_with_options(
+            &global,
+            "corp",
+            InitOptions {
+                proxy_enabled: true,
+                ..InitOptions::default()
+            },
+        )
+        .unwrap();
+        assert!(p1.proxy.enabled);
+        assert_eq!(p1.proxy.port, 1081);
+
+        let (mut p2, paths2) = init_project(&global, "legacy", None).unwrap();
+        p2.proxy.port = 0;
+        save_project_config(&paths2.config_file, &p2).unwrap();
+
+        let allocated = ensure_proxy_port(&global, &mut p2, &paths2).unwrap();
+        assert_eq!(allocated, 1082);
+        assert_eq!(p2.proxy.port, 1082);
+        let reloaded = load_project_config(&paths2.config_file).unwrap();
+        assert_eq!(reloaded.proxy.port, 1082);
     }
 
     #[test]

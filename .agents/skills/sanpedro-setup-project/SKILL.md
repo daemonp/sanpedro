@@ -30,6 +30,9 @@ sanpedro init acme
 
 # Or mount an existing host directory at /workspace inside the VM
 sanpedro init acme --workspace ~/src/acme
+
+# Optional: enable opt-in SOCKS5 proxy sharing the jail's network/VPN stack (vsock:5003)
+sanpedro init corp --net passt --proxy
 ```
 
 This creates `~/.local/share/sanpedro/projects/<name>/`:
@@ -64,6 +67,13 @@ autostart = false           # set true to start `opencode serve --service` on bo
 port = 4101                 # auto-allocated from global opencode_port_base (4101)
 password = "<generated>"    # used for HTTP Basic auth and pairing
 
+[proxy]
+enabled = false             # set true (or init with --proxy) to expose SOCKS5 over vsock:5003
+bind = "127.0.0.1"          # host bind IP (loopback by default)
+port = 1081                 # auto-allocated from global proxy_port_base (1081, >= 1024)
+username = ""               # optional RFC 1929 auth (defaults to "sanpedro" when password is set)
+password = ""               # optional RFC 1929 auth password (enforced on host sidecar only)
+
 [window]
 class = "sanpedro-acme"        # Wayland app-id / Hyprland window class
 title_prefix = "[acme] "
@@ -82,7 +92,7 @@ allowed_rp_ids = []         # empty = allow all; e.g. ["github.com", "acme.okta.
 # ro = true
 ```
 
-Global defaults live in `~/.config/sanpedro/config.toml` (optional; fields: `data_dir`, `shared_dir`, `default_cpus`, `default_ram_mib`, `default_net`, `default_display`, `opencode_port_base`, `mounts`).
+Global defaults live in `~/.config/sanpedro/config.toml` (optional; fields: `data_dir`, `shared_dir`, `default_cpus`, `default_ram_mib`, `default_net`, `default_display`, `opencode_port_base`, `ssh_port_base`, `proxy_port_base`, `mounts`).
 
 **Forbidden host mounts:** San Pedro refuses to mount these directories wholesale to protect host credentials: `~`, `~/.claude`, `~/.config/opencode`, `~/.gemini`, `~/.gemini/config`, `~/.ssh`, `~/.config/gh`, and `~/.config/chromium`.
 
@@ -96,6 +106,9 @@ sanpedro acme exec -t -- htop             # exec with PTY
 sanpedro acme ssh key-add ~/.ssh/id_ed25519.pub
 sanpedro acme ssh                         # connect via opt-in pubkey-only guest sshd
 sanpedro acme ssh config                  # print ~/.ssh/config stanza (for VS Code/Zed/rsync)
+sanpedro acme proxy status                # inspect opt-in SOCKS5 proxy (vsock:5003) & listener status
+sanpedro acme proxy url                   # print socks5h://127.0.0.1:<port>
+eval "$(sanpedro acme proxy env)"         # export ALL_PROXY / HTTP_PROXY / HTTPS_PROXY in host shell
 
 sanpedro acme chrome                      # launch isolated Chromium (Wayland)
 sanpedro acme chrome https://example.com  # open a specific URL

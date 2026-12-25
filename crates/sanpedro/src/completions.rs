@@ -34,6 +34,7 @@ const JAIL_COMMANDS: &[(&str, &str)] = &[
     ("shell", "Open an interactive PTY shell in /workspace"),
     ("exec", "Execute a command inside the jail"),
     ("ssh", "Connect via host ssh or manage guest sshd"),
+    ("proxy", "Inspect or export the jail's SOCKS5 proxy"),
     ("start", "Boot the jail (detached by default)"),
     ("stop", "Gracefully shut down the jail"),
     ("restart", "Restart a running jail"),
@@ -113,6 +114,18 @@ const SSH_SUBCOMMANDS: &[(&str, &str)] = &[
     ),
     ("key-list", "List authorized SSH public keys"),
     ("key-rm", "Remove an authorized SSH public key"),
+];
+
+const PROXY_SUBCOMMANDS: &[(&str, &str)] = &[
+    (
+        "status",
+        "Show SOCKS5 proxy configuration and listener status",
+    ),
+    ("url", "Print the SOCKS5 proxy URL (socks5h://...)"),
+    (
+        "env",
+        "Print shell export lines for ALL_PROXY/HTTP_PROXY/HTTPS_PROXY",
+    ),
 ];
 
 /// Print the shell hook that delegates tab completion dynamically back to
@@ -195,6 +208,7 @@ fn complete_flags(words: &[String], cur: &str) -> Vec<Candidate> {
                 "--ssh-key",
                 "Authorize an initial SSH public key (.pub path or raw key)",
             ),
+            ("--proxy", "Enable opt-in host-to-guest SOCKS5 proxy"),
         ],
         ("ls" | "list" | "status" | "doctor", _, _) => {
             &[("--json", "Output machine-readable JSON")]
@@ -346,6 +360,7 @@ pub fn complete_words(global: &GlobalConfig, cword: usize, words: &[String]) -> 
         }
         ("desktop", 3) => filter_prefix(pairs_to_candidates(DESKTOP_SUBCOMMANDS), cur),
         ("ssh", 3) => filter_prefix(pairs_to_candidates(SSH_SUBCOMMANDS), cur),
+        ("proxy", 3) => filter_prefix(pairs_to_candidates(PROXY_SUBCOMMANDS), cur),
         _ => Vec::new(),
     }
 }
@@ -463,6 +478,31 @@ mod tests {
         assert_eq!(
             flags.iter().map(|c| c.value.as_str()).collect::<Vec<_>>(),
             vec!["--force"]
+        );
+
+        let words = vec!["sanpedro".into(), "acme".into(), "proxy".into(), "".into()];
+        let proxy_subs = complete_words(&global, 3, &words);
+        assert_eq!(
+            proxy_subs
+                .iter()
+                .map(|c| c.value.as_str())
+                .collect::<Vec<_>>(),
+            vec!["status", "url", "env"]
+        );
+
+        let words = vec![
+            "sanpedro".into(),
+            "init".into(),
+            "acme".into(),
+            "--pr".into(),
+        ];
+        let init_flags = complete_words(&global, 3, &words);
+        assert_eq!(
+            init_flags
+                .iter()
+                .map(|c| c.value.as_str())
+                .collect::<Vec<_>>(),
+            vec!["--proxy"]
         );
     }
 }
